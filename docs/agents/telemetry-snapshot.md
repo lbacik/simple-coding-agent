@@ -59,15 +59,54 @@ with it.
   responses, `context` (latest and peak main-thread context, window,
   auto-compact threshold, compactions, up to 20 running-first subagents),
   `provider_rate_limit` (always `unavailable` in v1), and
-  `elapsed_seconds`/`timeout_seconds`. USD cost is intentionally out of v1.
+  `elapsed_seconds`/`timeout_seconds`, and `cost_usd`: the attempt's cost
+  so far while the model runs, frozen at its final value after model
+  execution ends like the other `current_attempt` figures.
 - `last_finished` (`attempt_id`, `issue_number`, `issue_title`, `outcome`,
-  `finished_at`, `budget_used`, `turns`, `pull_request: {number, url} |
-  null`) is held in memory, updated at finalisation, and seeded at startup
-  from disk, so it survives restarts. It is shown alongside `current_attempt`
-  too. Its `budget_used` and `turns` figures use the `measured` basis (or
-  `unavailable` when no token budget was reported); archives written before
+  `finished_at`, `budget_used`, `turns`, `cost_usd`, `pull_request: {number,
+  url} | null`) is held in memory, updated at finalisation, and seeded at
+  startup from disk, so it survives restarts. It is shown alongside
+  `current_attempt` too. Its `budget_used` and `turns` figures use the
+  `measured` basis (or `unavailable` when no token budget was reported);
+  its `cost_usd` is the attempt's final cost (the same value as
+  `token_budget.total_cost_usd` in its archive); archives written before
   the title and pull-request fields existed seed an `"unknown"` title and a
   null pull request.
+
+## USD cost figures (`cost_usd`)
+
+Both `current_attempt.cost_usd` and `last_finished.cost_usd` are figures
+(`{value, basis}` plus a `reason` when `unavailable`), so unknown cost is
+never zero (`value: null`, never `0`):
+
+- `measured` when the provider or SDK reports the cost: the terminal
+  `ResultMessage.total_cost_usd` (and the per-model `model_usage` `costUSD`
+  entries it aggregates) the executor reconciles into the attempt archive's
+  `token_budget.total_cost_usd`. A bare numeric cost in a summary or archive
+  reads as `measured`.
+- `estimated` if the agent computes the cost from token counts (no producer
+  does today; the basis is reserved so a future estimator needs no version
+  bump).
+- `unavailable` with a short `reason` when there is no trustworthy source:
+  mid-run `current_attempt.cost_usd` carries
+  `"cost is reported only in the final result"`, and any cost figure without
+  a source carries `"not reported"` (for example a `last_finished` seeded
+  from an archive without usage data).
+
+Decisions recorded here (telemetry issue #308):
+
+- Mid-attempt cost is not available from the runtime: the SDK reports cost
+  only in the terminal `ResultMessage`, and per-response `usage` carries no
+  trustworthy incremental cost, so `current_attempt.cost_usd` stays
+  `unavailable` while the model runs. The executor publishes one final
+  attempt view after the terminal result, which carries the reported total;
+  the served figure then turns `measured` (or stays `unavailable` when the
+  terminal reports none) and stays frozen until finalisation clears it.
+- The archive records no separate per-model `costBasis` field: per-model
+  `costUSD` entries and the reconciled `total_cost_usd` are all SDK/CLI
+  reports, so they map to the figure basis `measured` — including totals the
+  CLI prices through the managed-pricing override (`managed-settings.json`),
+  which still report what the runtime charged, not an agent estimate.
 - `recent_events` is the last up to 50 redacted log events, newest last, each
   `{timestamp, level, event, issue_number, phase, text}` with `text` truncated
   to 300 characters. High-volume `limits_checked` and `tool_call` events are

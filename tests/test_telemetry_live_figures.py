@@ -226,7 +226,9 @@ def test_live_figures_match_the_attempt_in_progress_example_shape() -> None:
     assert set(current["elapsed_seconds"]) == set(example["elapsed_seconds"])
     assert current["elapsed_seconds"] == {"value": 2700, "basis": "measured"}
     assert isinstance(current["observed_at"], str) and current["observed_at"]
-    assert "usd" not in json.dumps(current).lower()
+    assert current["cost_usd"] == example["cost_usd"]
+    assert current["cost_usd"]["basis"] == "unavailable"
+    assert current["cost_usd"]["value"] is None
 
 
 def test_soft_threshold_crossed_matches_the_handoff_example_shape() -> None:
@@ -266,7 +268,9 @@ def test_soft_threshold_crossed_matches_the_handoff_example_shape() -> None:
     assert soft["crossed_at"] == "2026-09-30T11:55:00Z"
     assert current["budget"]["used"] == {"value": 3050000, "basis": "estimated"}
     assert current["turns"]["value"] == 47
-    assert "usd" not in json.dumps(current).lower()
+    assert current["cost_usd"] == example["cost_usd"]
+    assert current["cost_usd"]["basis"] == "unavailable"
+    assert current["cost_usd"]["value"] is None
 
 
 def test_used_basis_is_measured_when_nothing_is_estimated() -> None:
@@ -530,3 +534,142 @@ def test_lifecycle_wiring_leaves_plain_function_runners_alone(tmp_path: Path) ->
     )
 
     lifecycle._wire_attempt_telemetry_publisher()  # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# cost_usd: mid-run unavailable, measured once the terminal reports it
+# ---------------------------------------------------------------------------
+
+
+def test_current_cost_is_unavailable_before_the_first_view() -> None:
+    reporter = make_reporter()
+    reporter.begin_attempt(claim_seed())
+
+    current = reporter.snapshot(StubControl())["current_attempt"]
+
+    assert current is not None
+    assert current["cost_usd"]["basis"] == "unavailable"
+    assert current["cost_usd"]["value"] is None
+    assert isinstance(current["cost_usd"]["reason"], str) and current["cost_usd"]["reason"]
+
+
+def test_current_cost_stays_unavailable_while_the_model_runs() -> None:
+    reporter = make_reporter()
+    reporter.begin_attempt(claim_seed())
+    reporter.publish_attempt_view(raw_view())
+
+    current = reporter.snapshot(StubControl())["current_attempt"]
+
+    assert current is not None
+    # The SDK reports cost only in the terminal result, so a live view
+    # without cost is unavailable (never zero), not an estimate.
+    assert current["cost_usd"] == {
+        "value": None,
+        "basis": "unavailable",
+        "reason": "cost is reported only in the final result",
+    }
+
+
+def test_current_cost_is_measured_once_the_view_reports_it() -> None:
+    reporter = make_reporter()
+    reporter.begin_attempt(claim_seed())
+    view = raw_view()
+    view["cost_usd"] = 5.09
+    view["cost_usd_basis"] = "measured"
+    reporter.publish_attempt_view(view)
+
+    current = reporter.snapshot(StubControl())["current_attempt"]
+
+    assert current is not None
+    assert current["cost_usd"] == {"value": 5.09, "basis": "measured"}
+
+
+def test_current_cost_keeps_an_estimated_basis() -> None:
+    reporter = make_reporter()
+    reporter.begin_attempt(claim_seed())
+    view = raw_view()
+    view["cost_usd"] = 1.5
+    view["cost_usd_basis"] = "estimated"
+    reporter.publish_attempt_view(view)
+
+    current = reporter.snapshot(StubControl())["current_attempt"]
+
+    assert current is not None
+    assert current["cost_usd"] == {"value": 1.5, "basis": "estimated"}
+
+
+def test_malformed_cost_basis_keeps_the_last_good_section() -> None:
+    reporter = make_reporter()
+    reporter.begin_attempt(claim_seed())
+    good = raw_view()
+    good["cost_usd"] = 5.09
+    good["cost_usd_basis"] = "measured"
+    reporter.publish_attempt_view(good)
+    before = reporter.snapshot(StubControl())["current_attempt"]
+
+    bad = raw_view()
+    bad["cost_usd"] = 5.09
+    bad["cost_usd_basis"] = "managed"
+    reporter.publish_attempt_view(bad)
+
+    assert reporter.snapshot(StubControl())["current_attempt"] == before
+
+
+def test_executor_freezes_the_terminal_cost_in_the_current_view(
+    tmp_path: Path,
+) -> None:
+    reporter = make_reporter()
+    reporter.begin_attempt(claim_seed())
+
+    terminal = terminal_result()
+    terminal.total_cost_usd = 5.09
+    executor = ModelExecutor(
+        executor_config(tmp_path),
+        client_factory=lambda options: FakeClient(
+            options,
+            [usage_message(0, 1000), usage_message(1, 2000), terminal],
+        ),
+        attempt_publisher=reporter.publish_attempt_view,
+    )
+
+    execution = asyncio.run(
+        executor.execute(
+            issue_body="Fix the widget.", working_directory=tmp_path / "repo"
+        )
+    )
+
+    assert execution.status is ModelExecutionStatus.SUCCEEDED
+    assert execution.token_budget["total_cost_usd"] == 5.09
+
+    current = reporter.snapshot(StubControl())["current_attempt"]
+    assert current is not None
+    assert current["cost_usd"] == {"value": 5.09, "basis": "measured"}
+
+    frozen = reporter.snapshot(StubControl())["current_attempt"]
+    assert reporter.snapshot(StubControl())["current_attempt"] == frozen
+
+
+def test_executor_view_without_terminal_cost_stays_unavailable(
+    tmp_path: Path,
+) -> None:
+    reporter = make_reporter()
+    reporter.begin_attempt(claim_seed())
+    executor = ModelExecutor(
+        executor_config(tmp_path),
+        client_factory=lambda options: FakeClient(
+            options,
+            [usage_message(0, 1000), usage_message(1, 2000), terminal_result()],
+        ),
+        attempt_publisher=reporter.publish_attempt_view,
+    )
+
+    asyncio.run(
+        executor.execute(
+            issue_body="Fix the widget.", working_directory=tmp_path / "repo"
+        )
+    )
+
+    current = reporter.snapshot(StubControl())["current_attempt"]
+    assert current is not None
+    assert current["cost_usd"]["basis"] == "unavailable"
+    assert current["cost_usd"]["value"] is None

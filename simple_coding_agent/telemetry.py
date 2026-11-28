@@ -41,6 +41,7 @@ from datetime import UTC, datetime
 import copy
 import json
 import logging
+import math
 from pathlib import Path
 import threading
 from typing import Any, Protocol
@@ -463,6 +464,85 @@ def _measured_figure(candidate: object) -> dict:
     return {"value": value, "basis": "measured"}
 
 
+#: Bases a USD cost figure may carry when a value is known. ``measured`` is
+#: an SDK/CLI report (``ResultMessage.total_cost_usd`` and the per-model
+#: ``model_usage`` ``costUSD`` entries it aggregates); ``estimated`` is an
+#: agent-side computation from token counts. Anything else is
+#: ``unavailable`` (never zero).
+COST_BASES = ("measured", "estimated")
+
+#: Reason carried by a live ``current_attempt.cost_usd`` figure while the
+#: model is still running. The SDK reports cost only in the terminal
+#: ``ResultMessage``, so no trustworthy mid-attempt source exists.
+COST_MID_RUN_REASON = "cost is reported only in the final result"
+
+
+def _as_cost_value(candidate: object) -> float | None:
+    """A non-negative finite USD value, or ``None`` when not trustworthy."""
+
+    if isinstance(candidate, bool):
+        return None
+    if isinstance(candidate, int):
+        return float(candidate) if candidate >= 0 else None
+    if isinstance(candidate, float):
+        if not math.isfinite(candidate) or candidate < 0:
+            return None
+        return candidate
+    return None
+
+
+def _cost_figure(candidate: object, *, unavailable_reason: str = "not reported") -> dict:
+    """A USD cost figure, or unavailable (never zero) when not trustworthy.
+
+    A bare non-negative number reads as ``measured`` (an SDK/CLI report);
+    a figure object with a ``measured``/``estimated`` basis keeps its basis.
+    """
+
+    basis: object = None
+    reason: object = None
+    value_candidate: object = candidate
+    if isinstance(candidate, dict):
+        basis = candidate.get("basis")
+        reason = candidate.get("reason")
+        value_candidate = candidate.get("value")
+    value = _as_cost_value(value_candidate)
+    if value is None:
+        if isinstance(reason, str) and reason:
+            return {"value": None, "basis": "unavailable", "reason": reason}
+        return {"value": None, "basis": "unavailable", "reason": unavailable_reason}
+    if basis in COST_BASES:
+        return {"value": value, "basis": basis}
+    return {"value": value, "basis": "measured"}
+
+
+def _live_cost_figure(view: dict) -> dict:
+    """The ``current_attempt.cost_usd`` figure from a published live view.
+
+    The executor publishes ``cost_usd`` with ``cost_usd_basis``/``cost_usd_reason``
+    once the terminal result reports it; before that the view carries no cost
+    keys and the figure stays ``unavailable`` (never zero) so a dashboard can
+    tell "no cost reported yet" from a free run. Raises ``ValueError`` on a
+    malformed basis or reason so the caller keeps the last good section.
+    """
+
+    if "cost_usd" not in view and "cost_usd_basis" not in view:
+        return {"value": None, "basis": "unavailable", "reason": COST_MID_RUN_REASON}
+    basis = view.get("cost_usd_basis", "measured")
+    reason = view.get("cost_usd_reason")
+    if basis not in (*COST_BASES, "unavailable"):
+        raise ValueError("published attempt view cost_usd_basis must be measured, estimated or unavailable")
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError("published attempt view cost_usd_reason must be a string or None")
+    value = _as_cost_value(view.get("cost_usd"))
+    if basis == "unavailable" or value is None:
+        return {
+            "value": None,
+            "basis": "unavailable",
+            "reason": reason if isinstance(reason, str) and reason else COST_MID_RUN_REASON,
+        }
+    return {"value": value, "basis": basis}
+
+
 def _context_window_figure(view: dict, prefix: str) -> dict:
     """One window/threshold figure from a published view.
 
@@ -614,8 +694,10 @@ def _normalize_pull_request(candidate: object) -> dict | None:
 def _normalize_last_finished(summary: object) -> dict:
     """Normalize a ``finish_attempt`` summary to the stored ``last_finished`` view.
 
-    Accepts bare token/turn counts (or measured figure objects) plus an
-    optional ``{number, url}`` pull request. Archives written before the
+    Accepts bare token/turn/cost counts (or figure objects) plus an
+    optional ``{number, url}`` pull request. A bare cost reads as
+    ``measured`` (an SDK/CLI report); a figure keeps its
+    ``measured``/``estimated`` basis. Archives written before the
     title and pull-request fields existed normalize to an ``"unknown"``
     title and a ``None`` pull request. Raises ``ValueError`` on a missing
     or malformed attempt identity, outcome, or finish time.
@@ -658,6 +740,7 @@ def _normalize_last_finished(summary: object) -> dict:
         "finished_at": finished_at,
         "budget_used": _measured_figure(summary.get("budget_used")),
         "turns": _measured_figure(summary.get("turns")),
+        "cost_usd": _cost_figure(summary.get("cost_usd")),
         "pull_request": _normalize_pull_request(summary.get("pull_request")),
         "lifecycle_state": lifecycle_state,
     }
@@ -685,9 +768,11 @@ def load_last_finished(data_dir: Path) -> dict | None:
     token_budget = record.get("token_budget")
     budget_used = None
     turns = None
+    cost_usd = None
     if isinstance(token_budget, dict):
         budget_used = token_budget.get("actual_tokens")
         turns = token_budget.get("turns")
+        cost_usd = token_budget.get("total_cost_usd")
     return _normalize_last_finished(
         {
             "attempt_id": record.get("started_at"),
@@ -697,6 +782,7 @@ def load_last_finished(data_dir: Path) -> dict | None:
             "finished_at": record.get("completed_at"),
             "budget_used": budget_used,
             "turns": turns,
+            "cost_usd": cost_usd,
             "pull_request": record.get("pull_request"),
             "lifecycle_state": record.get("lifecycle_state", "finished"),
         }
@@ -1033,6 +1119,7 @@ class TelemetryReporter:
                     else _figure_unavailable()
                 ),
             },
+            "cost_usd": _figure_unavailable(),
             "turns": {
                 "value": None,
                 "basis": "unavailable",
@@ -1233,6 +1320,7 @@ class TelemetryReporter:
                 "subagents": _build_subagents(view),
             },
             "provider_rate_limit": _figure_unavailable("not exposed through the gateway"),
+            "cost_usd": _live_cost_figure(view),
             "elapsed_seconds": {"value": elapsed_seconds, "basis": "measured"},
             "timeout_seconds": (
                 _figure_configured(timeout_seconds)

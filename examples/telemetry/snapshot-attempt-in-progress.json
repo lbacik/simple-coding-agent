@@ -38,7 +38,6 @@
   "current_attempt": {
     "attempt_id": "2026-09-30T09:30:00Z",
     "issue_number": 977,
-    "issue_title": "Example: add a synthetic widget panel",
     "observed_at": "2026-09-30T10:14:52Z",
     "budget": {
       "used": {
@@ -168,6 +167,11 @@
       "basis": "unavailable",
       "reason": "not exposed through the gateway"
     },
+    "cost_usd": {
+      "value": null,
+      "basis": "unavailable",
+      "reason": "cost is reported only in the final result"
+    },
     "elapsed_seconds": {
       "value": 2700,
       "basis": "measured"
@@ -175,7 +179,8 @@
     "timeout_seconds": {
       "value": 3600,
       "basis": "configured"
-    }
+    },
+    "issue_title": "Example: add a synthetic widget panel"
   },
   "last_finished": {
     "attempt_id": "2026-09-29T15:10:00Z",
@@ -189,6 +194,10 @@
     },
     "turns": {
       "value": 23,
+      "basis": "measured"
+    },
+    "cost_usd": {
+      "value": 3.25,
       "basis": "measured"
     },
     "pull_request": {
