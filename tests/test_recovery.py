@@ -8,12 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from simple_coding_agent.attempt_state import AttemptPhase, AttemptStateStore
+from simple_coding_agent.attempt_state import (
+    AttemptPhase,
+    AttemptStateError,
+    AttemptStateStore,
+)
 from simple_coding_agent.completion import AttemptOutcome
 from simple_coding_agent.control import CommandAcknowledgement, ControlStore
 from simple_coding_agent.finalization import AttemptCompletionStore
 from simple_coding_agent.github_tracker import Assignment, Claim, TrackerIssue
 from simple_coding_agent.lifecycle import AgentLifecycle, LifecycleStatus
+from simple_coding_agent.observability import AttemptArchive
 from simple_coding_agent.recovery import (
     RecoveryAttemptNotFoundError,
     RecoveryRejectedError,
@@ -54,14 +59,23 @@ def _default_tracker() -> FakeTracker:
     return FakeTracker(issues={24: _issue(24, assignees=("agent",))})
 
 
-def make_lifecycle(tmp_path: Path, *, tracker=None, workspace=None, publisher=None, store=None):
+def make_lifecycle(
+    tmp_path: Path,
+    *,
+    tracker=None,
+    workspace=None,
+    publisher=None,
+    store=None,
+    attempt_state=None,
+    **extra,
+):
     tracker = tracker or _default_tracker()
     workspace = workspace or InMemoryWorkspace(tmp_path / "workspace", issue_number=24)
     publisher = publisher or FakePublisher()
     store = store or ControlStore(tmp_path)
     lifecycle = AgentLifecycle(
         tracker=tracker,
-        attempt_state=AttemptStateStore(tmp_path),
+        attempt_state=attempt_state or AttemptStateStore(tmp_path),
         workspace=workspace,
         profile_loader=lambda _: type("Profile", (), {"base_branch": "main"})(),
         publisher=publisher,
@@ -70,6 +84,7 @@ def make_lifecycle(tmp_path: Path, *, tracker=None, workspace=None, publisher=No
         completion_store=AttemptCompletionStore(tmp_path),
         sleeper=lambda seconds: None,
         repository="owner/repo",
+        **extra,
     )
     return lifecycle, tracker, workspace, publisher, store
 
@@ -1202,3 +1217,247 @@ def test_startup_reconciliation_with_a_missing_issue_stays_fatal_despite_dirt(
         lifecycle.run_once()
 
     assert AttemptStateStore(tmp_path).read() is not None
+
+
+# ---------------------------------------------------------------------------
+# issue #111: startup reconciliation and recovery retry infer alike
+# ---------------------------------------------------------------------------
+
+
+class _RecordingPublisher(FakePublisher):
+    """Records the event count and checkpoint phase seen at publication."""
+
+    def __init__(self, root: Path, events: list[str]) -> None:
+        super().__init__()
+        self._root = root
+        self._events = events
+        self.seen: list[tuple[int, AttemptPhase | None]] = []
+        self.archive_reads_before: list[int] = []
+
+    def publish(self, request: object):
+        current = AttemptStateStore(self._root).read()
+        self.seen.append((len(self._events), current.phase if current else None))
+        self.archive_reads_before.append(len(_CountingArchive.reads))
+        return super().publish(request)
+
+
+class _CountingArchive(AttemptArchive):
+    reads: list[str] = []
+
+    def read_attempt(self) -> dict[str, object]:
+        _CountingArchive.reads.append(self.started_at)
+        return super().read_attempt()
+
+
+class _CountingWorkspace(InMemoryWorkspace):
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self.commit_reads = 0
+
+    def commits_added(self, prepared):
+        self.commit_reads += 1
+        return super().commits_added(prepared)
+
+
+class _FailingAdvanceState(AttemptStateStore):
+    """An attempt state whose advance to PUSHING fails after seeding."""
+
+    def transition(self, phase: AttemptPhase):
+        if phase is AttemptPhase.PUSHING:
+            raise AttemptStateError("injected transition failure")
+        return super().transition(phase)
+
+
+def _inference_lifecycle(root: Path, *, commits: int, attempt_state=None):
+    """A lifecycle over a retained attempt in ``root``, recording effects."""
+
+    root.mkdir()
+    events: list[str] = []
+    workspace = _CountingWorkspace(root / "workspace", issue_number=24)
+    for index in range(commits):
+        workspace.model_commit(f"work {index}")
+    publisher = _RecordingPublisher(root, events)
+    lifecycle, _, _, _, _ = make_lifecycle(
+        root,
+        workspace=workspace,
+        publisher=publisher,
+        attempt_state=attempt_state,
+        event_log=lambda event, detail="", level="INFO", issue_number=None: events.append(
+            event
+        ),
+        attempt_archive_factory=lambda issue_number, started_at: _CountingArchive(
+            root, issue_number=issue_number, started_at=started_at
+        ),
+    )
+    return lifecycle, publisher, events, workspace
+
+
+def _retain(root: Path, phase: AttemptPhase, *, final_check_started: bool = False):
+    checkpoint = start_checkpoint(root, phase)
+    assert checkpoint is not None
+    if final_check_started:
+        AttemptArchive(root, issue_number=24, started_at=checkpoint.started_at).write_attempt(
+            {"final_check_started": "2026-09-24T08:15:00Z"}
+        )
+    return checkpoint
+
+
+def _infer_via(entry: str, root: Path, phase: AttemptPhase, *, commits: int,
+               final_check_started: bool = False, attempt_state=None):
+    """Run startup reconciliation or ``recovery retry`` on one retained attempt."""
+
+    lifecycle, publisher, events, workspace = _inference_lifecycle(
+        root, commits=commits, attempt_state=attempt_state
+    )
+    checkpoint = _retain(root, phase, final_check_started=final_check_started)
+    if entry == "startup":
+        lifecycle.run_once()
+    else:
+        lifecycle.submit_recovery_retry(f"req-{entry}", checkpoint.started_at)
+    return publisher, events, workspace
+
+
+@pytest.mark.parametrize(
+    ("phase", "commits", "final_check_started"),
+    [
+        (AttemptPhase.MODEL_RUNNING, 1, True),
+        (AttemptPhase.MODEL_RUNNING, 1, False),
+        (AttemptPhase.MODEL_RUNNING, 0, False),
+        (AttemptPhase.MODEL_RUNNING, 0, True),
+        (AttemptPhase.PUSHING, 1, False),
+        (AttemptPhase.PUBLISHING, 0, False),
+        (AttemptPhase.CLAIMED, 0, False),
+        (AttemptPhase.SETUP, 0, False),
+    ],
+)
+def test_startup_and_retry_publish_the_same_inferred_request(
+    tmp_path: Path, phase: AttemptPhase, commits: int, final_check_started: bool
+) -> None:
+    startup, _, _ = _infer_via(
+        "startup", tmp_path / "startup", phase,
+        commits=commits, final_check_started=final_check_started,
+    )
+    retry, _, _ = _infer_via(
+        "retry", tmp_path / "retry", phase,
+        commits=commits, final_check_started=final_check_started,
+    )
+
+    assert startup.requests, "startup published nothing"
+    assert retry.requests, "retry published nothing"
+    for field in ("decision", "details", "note_commit_sha"):
+        assert getattr(retry.requests[0], field) == getattr(startup.requests[0], field)
+
+
+def test_only_startup_reports_an_interrupted_final_check(tmp_path: Path) -> None:
+    """The shared inference emits nothing; the event stays a startup effect."""
+
+    startup, startup_events, _ = _infer_via(
+        "startup", tmp_path / "startup", AttemptPhase.MODEL_RUNNING,
+        commits=1, final_check_started=True,
+    )
+    _, retry_events, _ = _infer_via(
+        "retry", tmp_path / "retry", AttemptPhase.MODEL_RUNNING,
+        commits=1, final_check_started=True,
+    )
+
+    assert "final_check_interrupted" in startup_events
+    # Reported before publication, never after it.
+    published_after = startup.seen[0][0]
+    assert startup_events.index("final_check_interrupted") < published_after
+    assert "final_check_interrupted" not in retry_events
+    # An interrupted final check never advances the checkpoint to pushing.
+    assert "attempt_phase_transitioned" not in startup_events
+    assert "attempt_phase_transitioned" not in retry_events
+
+
+@pytest.mark.parametrize("entry", ["startup", "retry"])
+def test_preserved_model_commits_advance_the_checkpoint_before_publication(
+    tmp_path: Path, entry: str
+) -> None:
+    publisher, events, _ = _infer_via(
+        entry, tmp_path / entry, AttemptPhase.MODEL_RUNNING, commits=1
+    )
+
+    published_after, phase_at_publication = publisher.seen[0]
+    assert events.index("attempt_phase_transitioned") < published_after
+    assert phase_at_publication is AttemptPhase.PUSHING
+
+
+def test_a_failed_advance_to_pushing_fails_the_startup_replay(tmp_path: Path) -> None:
+    """Startup does not swallow the failed advance: the replay ends as an error."""
+
+    publisher, events, _ = _infer_via(
+        "startup", tmp_path / "startup", AttemptPhase.MODEL_RUNNING, commits=1,
+        attempt_state=_FailingAdvanceState(tmp_path / "startup"),
+    )
+
+    assert "attempt_exception" in events
+    assert "attempt_phase_transitioned" not in events
+    assert publisher.outcomes == [AttemptOutcome.INFRASTRUCTURE_ERROR]
+
+
+def test_a_failed_advance_to_pushing_does_not_stop_retry(tmp_path: Path) -> None:
+    publisher, events, _ = _infer_via(
+        "retry", tmp_path / "retry", AttemptPhase.MODEL_RUNNING, commits=1,
+        attempt_state=_FailingAdvanceState(tmp_path / "retry"),
+    )
+
+    assert publisher.requests[0].decision.outcome is AttemptOutcome.INCOMPLETE
+    assert publisher.seen[0][1] is AttemptPhase.MODEL_RUNNING
+    assert "attempt_exception" not in events
+    assert "attempt_phase_transitioned" not in events
+
+
+@pytest.mark.parametrize("phase", [AttemptPhase.CLAIMED, AttemptPhase.SETUP])
+def test_only_retry_reads_commits_before_model_execution(
+    tmp_path: Path, phase: AttemptPhase
+) -> None:
+    _, _, startup_workspace = _infer_via(
+        "startup", tmp_path / "startup", phase, commits=1
+    )
+    _, _, retry_workspace = _infer_via("retry", tmp_path / "retry", phase, commits=1)
+
+    assert startup_workspace.commit_reads == 0
+    assert retry_workspace.commit_reads >= 1
+
+
+@pytest.mark.parametrize("entry", ["startup", "retry"])
+def test_inference_reads_the_archive_only_when_commits_exist(
+    tmp_path: Path, entry: str
+) -> None:
+    _CountingArchive.reads = []
+    publisher, _, _ = _infer_via(entry, tmp_path / entry, AttemptPhase.MODEL_RUNNING, commits=0)
+
+    # Finalization reads the archive later; inference happens before publication.
+    assert publisher.archive_reads_before == [0]
+
+
+class _UnknownProbeGitHub:
+    def find_attempt_comment(self, repository: str, issue_number: int, marker: str) -> bool:
+        raise RuntimeError("probe unavailable")
+
+    def find_pull_request(self, repository: str, branch: str):
+        raise RuntimeError("probe unavailable")
+
+
+def test_an_unknown_publication_probe_never_finalizes_or_releases_the_hold(
+    tmp_path: Path,
+) -> None:
+    checkpoint = start_checkpoint(tmp_path, AttemptPhase.PUBLISHING)
+    assert checkpoint is not None
+    publisher = FakePublisher()
+    publisher._github = _UnknownProbeGitHub()  # type: ignore[attr-defined]
+    lifecycle, _, _, _, _ = make_lifecycle(tmp_path, publisher=publisher)
+
+    recovery = lifecycle.control_status("owner/repo")["recovery"]
+
+    assert recovery["publication"] == {
+        "phase": "publishing",
+        "comment_confirmed": None,
+        "pull_request": None,
+    }
+    assert recovery["outcome"] is None
+    assert "recovery retry" in recovery["next_action"]
+    assert publisher.requests == []
+    assert AttemptStateStore(tmp_path).read() == checkpoint
+    assert AttemptCompletionStore(tmp_path).read_all() == {}
