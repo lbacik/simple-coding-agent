@@ -184,8 +184,10 @@ from simple_coding_agent.handoff_note import (
 from simple_coding_agent.operator_handoff import (
     ControlOperatorHandoff as _ControlOperatorHandoff,
     OperatorHandoffControl as OperatorHandoffControl,
+    classify_verdict as _classify_handoff_verdict,
     handoff_completion_cause as _handoff_completion_cause_core,
     handoff_owned_by_attempt as _handoff_owned_by_attempt_core,
+    not_fulfilled_reason as _handoff_not_fulfilled_reason,
     publish_budget_for_snapshot,
     wire_operator_handoff,
 )
@@ -6111,40 +6113,39 @@ class AgentLifecycle:
             return False
         if snapshot is None:
             return False
-        acknowledgement = snapshot.get("acknowledgement")
-        if acknowledgement == "completed":
-            return False
         request_id = snapshot.get("request_id")
         if not isinstance(request_id, str) or not request_id:
             return False
-        if acknowledgement != "accepted":
-            if acknowledgement != "not fulfilled":
-                return False
-            return self._handoff_owned_by_attempt(attempt_id)
-        cause = self._handoff_completion_cause(
-            snapshot,
-            issue_number=issue_number,
-            outcome=outcome,
-            prepared=prepared,
-            publication_started_at=publication_started_at,
-            check_allowance=check_allowance,
+        acknowledgement = snapshot.get("acknowledgement")
+        cause = (
+            self._handoff_completion_cause(
+                snapshot,
+                issue_number=issue_number,
+                outcome=outcome,
+                prepared=prepared,
+                publication_started_at=publication_started_at,
+                check_allowance=check_allowance,
+            )
+            if acknowledgement == "accepted"
+            else None
         )
-        if cause is None:
+        verdict = _classify_handoff_verdict(
+            acknowledgement,
+            completion_cause=cause,
+            owned_by_attempt=_handoff_owned_by_attempt_core(
+                snapshot.get("detail"), attempt_id
+            ),
+        )
+        if verdict != "hold":
             return False
-        resolved_hold = store.fail_handoff(
-            request_id,
-            f"Operator handoff {request_id} is not fulfilled: {cause}; the"
-            " branch, checkpoint, and working tree are retained for recovery"
-            f" of attempt {attempt_id}.",
-        )
-        if resolved_hold is not None:
-            self._emit_command_resolved(resolved_hold)
-        self._event_log(
-            "operator_handoff_not_fulfilled",
-            f"request={request_id}; {cause}",
-            level="WARNING",
-            issue_number=issue_number,
-        )
+        if cause is not None:
+            self._record_handoff_not_fulfilled(
+                store,
+                request_id,
+                cause,
+                attempt_id=attempt_id,
+                issue_number=issue_number,
+            )
         return True
 
     def _resolve_pending_handoff(
@@ -6190,10 +6191,13 @@ class AgentLifecycle:
         if snapshot is None:
             return None
         acknowledgement = snapshot.get("acknowledgement")
-        if acknowledgement == "completed":
-            return True
         if acknowledgement != "accepted":
-            return False if acknowledgement == "not fulfilled" else None
+            # Already terminal (or not a handoff): report it untouched, so
+            # crash replays and recovery retries resolve at most once.
+            verdict = _classify_handoff_verdict(
+                acknowledgement, completion_cause=None, owned_by_attempt=False
+            )
+            return None if verdict is None else verdict == "owned"
         request_id = snapshot.get("request_id")
         if not isinstance(request_id, str) or not request_id:
             return None
@@ -6205,7 +6209,10 @@ class AgentLifecycle:
             publication_started_at=publication_started_at,
             check_allowance=check_allowance,
         )
-        if cause is None:
+        verdict = _classify_handoff_verdict(
+            acknowledgement, completion_cause=cause, owned_by_attempt=False
+        )
+        if verdict == "owned":
             resolved_complete = store.complete_handoff(
                 request_id,
                 f"operator handoff fulfilled for issue #{issue_number}: a valid"
@@ -6221,12 +6228,29 @@ class AgentLifecycle:
                 issue_number=issue_number,
             )
             return True
-        hold_suffix = f" of attempt {attempt_id}" if attempt_id else ""
+        self._record_handoff_not_fulfilled(
+            store,
+            request_id,
+            cause or "",
+            attempt_id=attempt_id,
+            issue_number=issue_number,
+        )
+        return False
+
+    def _record_handoff_not_fulfilled(
+        self,
+        store: ControlStore,
+        request_id: str,
+        cause: str,
+        *,
+        attempt_id: str | None,
+        issue_number: int,
+    ) -> None:
+        """Mark the accepted handoff ``not fulfilled`` for this attempt's hold."""
+
         resolved_hold = store.fail_handoff(
             request_id,
-            f"Operator handoff {request_id} is not fulfilled: {cause}; the"
-            " branch, checkpoint, and working tree are retained for recovery"
-            f"{hold_suffix}.",
+            _handoff_not_fulfilled_reason(request_id, cause, attempt_id=attempt_id),
         )
         if resolved_hold is not None:
             self._emit_command_resolved(resolved_hold)
@@ -6236,7 +6260,6 @@ class AgentLifecycle:
             level="WARNING",
             issue_number=issue_number,
         )
-        return False
 
     def _check_operator_note(
         self, issue_number: int, prepared: PreparedAttempt | None

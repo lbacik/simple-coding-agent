@@ -22,6 +22,7 @@ from simple_coding_agent.operator_handoff import (
     handoff_completion_cause,
     handoff_deadlines,
     handoff_owned_by_attempt,
+    not_fulfilled_reason,
     operator_due_action,
     operator_handoff_provider,
     operator_handoff_reporter,
@@ -280,6 +281,27 @@ def test_hold_ownership_is_anchored_on_the_attempt_clause() -> None:
     )
     assert handoff_owned_by_attempt("... of attempt xyz.", "abc") is False
     assert handoff_owned_by_attempt(None, "abc") is False
+
+
+def test_not_fulfilled_reason_round_trips_through_the_ownership_check() -> None:
+    """The hold reason the lifecycle records is the one ownership parses."""
+
+    reason = not_fulfilled_reason("req-1", "too late", attempt_id="implement#7/2")
+
+    assert reason == (
+        "Operator handoff req-1 is not fulfilled: too late; the branch,"
+        " checkpoint, and working tree are retained for recovery of attempt"
+        " implement#7/2."
+    )
+    assert handoff_owned_by_attempt(reason, "implement#7/2") is True
+    assert handoff_owned_by_attempt(reason, "implement#7/1") is False
+
+
+def test_not_fulfilled_reason_without_an_attempt_names_no_owner() -> None:
+    reason = not_fulfilled_reason("req-1", "too late", attempt_id=None)
+
+    assert reason.endswith("retained for recovery.")
+    assert handoff_owned_by_attempt(reason, "implement#7/2") is False
 
 
 def test_format_matches_the_store_clock(tmp_path: Path) -> None:

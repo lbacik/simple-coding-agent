@@ -27,7 +27,9 @@ from typing import Literal, Protocol
 # ``accepted_at`` on every read.
 HANDOFF_MODEL_DEADLINE_SECONDS = 240
 HANDOFF_PUBLICATION_ALLOWANCE_SECONDS = 120
-HANDOFF_ABSOLUTE_DEADLINE_SECONDS = 360
+HANDOFF_ABSOLUTE_DEADLINE_SECONDS = (
+    HANDOFF_MODEL_DEADLINE_SECONDS + HANDOFF_PUBLICATION_ALLOWANCE_SECONDS
+)
 
 #: How long the executor waits before nudging a latched operator request
 #: with the single follow-up handoff prompt.
@@ -191,12 +193,29 @@ def handoff_completion_cause(
     return None
 
 
+def not_fulfilled_reason(request_id: str, cause: str, *, attempt_id: str | None) -> str:
+    """The ``not fulfilled`` reason recorded when an accepted handoff fails.
+
+    With an attempt ID the reason ends in the ``of attempt <id>.`` clause
+    that ``handoff_owned_by_attempt`` matches, so the writer and the parser
+    of that clause live side by side.
+    """
+
+    owner = f" of attempt {attempt_id}" if attempt_id else ""
+    return (
+        f"Operator handoff {request_id} is not fulfilled: {cause}; the"
+        " branch, checkpoint, and working tree are retained for recovery"
+        f"{owner}."
+    )
+
+
 def handoff_owned_by_attempt(detail: object, attempt_id: str) -> bool:
     """Whether the tracked handoff failure was recorded for this attempt.
 
     The hold records its retaining attempt ID in the ``not fulfilled``
-    reason, so a crash replay can tell a hold it must preserve from a stale
-    failure owned by an earlier attempt (which finalizes normally).
+    reason (see ``not_fulfilled_reason``), so a crash replay can tell a hold
+    it must preserve from a stale failure owned by an earlier attempt (which
+    finalizes normally).
     """
 
     return (
@@ -214,6 +233,9 @@ def classify_verdict(
 ) -> HandoffVerdict | None:
     """Map a snapshot plus the completion cause to the lifecycle verdict.
 
+    This is the single verdict table behind the Finalize attempt's handoff
+    policies (``AgentLifecycle._hold_failed_handoff`` before release and
+    ``AgentLifecycle._resolve_pending_handoff`` after the ledger entry).
     Returns ``"owned"`` when the handoff completes for this attempt,
     ``"hold"`` when the attempt must retain everything for operator
     recovery, ``"failed"`` when the failure belongs to another attempt (or
@@ -426,6 +448,7 @@ __all__ = [
     "handoff_completion_cause",
     "handoff_deadlines",
     "handoff_owned_by_attempt",
+    "not_fulfilled_reason",
     "operator_due_action",
     "operator_handoff_provider",
     "operator_handoff_reporter",
