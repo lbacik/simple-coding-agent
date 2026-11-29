@@ -1008,7 +1008,7 @@ def test_retry_with_an_invalid_recovered_note_reports_incomplete_not_infrastruct
     decision = lifecycle._publisher.requests[0].decision
     assert decision.outcome is AttemptOutcome.INCOMPLETE
     assert decision.publication_path is PublicationPath.PARTIAL
-    assert "reason" in decision.reasons[0].lower()
+    assert decision.reasons == ("Handoff note is missing a valid `reason` field.",)
 
 
 @pytest.mark.parametrize("valid", [True, False])
@@ -1024,7 +1024,8 @@ def test_startup_and_retry_validate_a_recovered_note_alike(
 
     startup_request = startup._publisher.requests[0]
     retry_request = retry._publisher.requests[0]
-    assert retry_request.decision == startup_request.decision
+    for field in ("decision", "details", "note_commit_sha"):
+        assert getattr(retry_request, field) == getattr(startup_request, field)
     expected = AttemptOutcome.HANDOFF if valid else AttemptOutcome.INCOMPLETE
     assert startup_request.decision.outcome is expected
 

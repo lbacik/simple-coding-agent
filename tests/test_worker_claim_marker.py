@@ -524,7 +524,9 @@ def test_recover_claim_without_an_assignment_is_nothing_to_recover() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _lifecycle(tmp_path: Path, tracker: FakeTracker) -> AgentLifecycle:
+def _lifecycle(
+    tmp_path: Path, tracker: FakeTracker, *, publisher: FakePublisher | None = None, **extra: object
+) -> AgentLifecycle:
     from simple_coding_agent.attempt_state import AttemptStateStore
     from simple_coding_agent.lifecycle import AgentLifecycle
 
@@ -533,9 +535,10 @@ def _lifecycle(tmp_path: Path, tracker: FakeTracker) -> AgentLifecycle:
         attempt_state=AttemptStateStore(tmp_path),
         workspace=InMemoryWorkspace(tmp_path / "repo"),
         profile_loader=lambda _: type("Profile", (), {"base_branch": "main"})(),
-        publisher=FakePublisher(),
+        publisher=publisher or FakePublisher(),
         attempt_runner=lambda received_claim, profile, prepared: None,  # type: ignore[return-value]
         event_log=lambda event, detail="", level="INFO", issue_number=None: None,
+        **extra,  # type: ignore[arg-type]
     )
 
 
@@ -552,20 +555,16 @@ def _retry_detail(tmp_path: Path, fresh: TrackerIssue) -> str:
 
     from simple_coding_agent.attempt_state import AttemptStateStore
     from simple_coding_agent.control import CommandAcknowledgement, ControlStore
-    from simple_coding_agent.lifecycle import AgentLifecycle
 
     state = AttemptStateStore(tmp_path)
     state.start(issue_number=24, branch="agent/issue-24")
     checkpoint = state.read()
     assert checkpoint is not None
     publisher = FakePublisher()
-    lifecycle = AgentLifecycle(
-        tracker=_RaceTracker(issues={24: fresh}, worker_id="worker-a"),  # type: ignore[arg-type]
-        attempt_state=state,
-        workspace=InMemoryWorkspace(tmp_path / "repo", issue_number=24),
-        profile_loader=lambda _: type("Profile", (), {"base_branch": "main"})(),
+    lifecycle = _lifecycle(
+        tmp_path,
+        _RaceTracker(issues={24: fresh}, worker_id="worker-a"),
         publisher=publisher,
-        attempt_runner=lambda received_claim, profile, prepared: None,  # type: ignore[return-value]
         control_store=ControlStore(tmp_path),
         sleeper=lambda seconds: None,
     )

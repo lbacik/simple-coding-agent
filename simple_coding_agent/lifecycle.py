@@ -192,6 +192,7 @@ from simple_coding_agent.recovery import (
     ReleaseEvidence,
     RetryEvidence,
     SharedRecordEvidence,
+    attempt_marker,
     dirty_tree_snapshot,
     filter_prompt_comments,
     final_check_interrupted,
@@ -4278,8 +4279,6 @@ class AgentLifecycle:
         Shape lives in :func:`recovery.publication_progress`; this method
         keeps only the GitHub lookups.
         """
-
-        from simple_coding_agent.recovery import attempt_marker
 
         comment_confirmed: bool | None = None
         pull_request: dict | None = None

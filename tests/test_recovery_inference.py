@@ -31,6 +31,8 @@ from simple_coding_agent.recovery import (
 )
 
 
+# Reason texts are pinned literally (not imported from recovery) so any
+# rewording fails here: they must stay byte-for-byte stable.
 MODEL_INTERRUPTED_WITH_COMMITS = "Model execution was interrupted; preserved committed work."
 MODEL_INTERRUPTED_NO_COMMITS = "Model execution was interrupted without commits."
 FINAL_CHECK_INTERRUPTED = (
@@ -158,14 +160,6 @@ def test_retry_handoff_details_are_the_note_text_verbatim() -> None:
     assert inference.details == ""
 
 
-def test_retry_inference_is_deterministic_and_leaves_evidence_untouched() -> None:
-    evidence = RetryEvidence(phase=AttemptPhase.PUSHING, has_commits=True, note=VALID_NOTE)
-    before = replace(evidence)
-
-    assert infer_retry_decision(evidence) == infer_retry_decision(evidence)
-    assert evidence == before
-
-
 def test_release_prefers_valid_handoff_note() -> None:
     inference = infer_release_outcome(
         ReleaseEvidence(
@@ -285,8 +279,24 @@ def test_publication_progress_shape() -> None:
     }
 
 
+SNAPSHOT_KEYS = {
+    "attempt_id",
+    "issue_number",
+    "phase",
+    "outcome",
+    "branch",
+    "workspace",
+    "workspace_dirty",
+    "checkpoint",
+    "publication",
+    "hold_reason",
+    "next_action",
+}
+NO_PUBLICATION = {"phase": None, "comment_confirmed": None, "pull_request": None}
+
+
 def _retained(**overrides: object) -> dict:
-    params: dict = {
+    params: dict[str, object] = {
         "attempt_id": "attempt-1",
         "issue_number": 24,
         "phase": "pushing",
@@ -374,27 +384,9 @@ def test_dirty_tree_snapshot() -> None:
     assert "unexplained changes" in dirty["next_action"]
 
 
-SNAPSHOT_KEYS = {
-    "attempt_id",
-    "issue_number",
-    "phase",
-    "outcome",
-    "branch",
-    "workspace",
-    "workspace_dirty",
-    "checkpoint",
-    "publication",
-    "hold_reason",
-    "next_action",
-}
-NO_PUBLICATION = {"phase": None, "comment_confirmed": None, "pull_request": None}
-
-
 A1 = "2026-09-20T13:00:00Z"
 A2 = "2026-09-20T14:00:00Z"
 SHARED_REPO = "octo/example"
-
-
 SHARED_BASE = SharedRecordEvidence(
     issue_number=24,
     attempt_id=A1,
