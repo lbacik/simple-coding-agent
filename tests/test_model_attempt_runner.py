@@ -18,10 +18,12 @@ from simple_coding_agent.completion import (
 from simple_coding_agent.config import RepositoryProfile
 from simple_coding_agent.github_tracker import Assignment, Claim, TrackerIssue
 from simple_coding_agent.git_workspace import PreparedAttempt, RebaseConflictError
+from simple_coding_agent.handoff_note import (
+    command_failure_detail as _command_failure_detail,
+)
 from simple_coding_agent.lifecycle import (
     ModelAttemptRunner,
     _build_starting_prompt,
-    _command_failure_detail,
 )
 from simple_coding_agent.model_execution import (
     ModelExecution,

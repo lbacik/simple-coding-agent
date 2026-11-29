@@ -988,6 +988,9 @@ HANDOFF_NOTE_FIELD_PATTERN = _HANDOFF_NOTE_FIELD_PATTERN
 PreviousCompleteNote = _PreviousCompleteNote
 HandoffNoteValidation = _HandoffNoteValidation
 
+command_failure_detail = _command_failure_detail
+git_diff_stat = _git_diff_stat
+last_check_call = _last_check_call
 emit_handoff_note_events = _emit_handoff_note_events
 read_handoff_note = _read_handoff_note
 classify_handoff_reason = _classify_handoff_reason
@@ -1020,10 +1023,13 @@ __all__ = [
     "RECOVERED_NOTE_PROVENANCE",
     "build_emergency_handoff_note",
     "classify_handoff_reason",
+    "command_failure_detail",
     "emit_handoff_note_events",
     "extract_recovered_handoff_note",
+    "git_diff_stat",
     "is_complete_handoff_note",
     "is_operator_request_note",
+    "last_check_call",
     "main_thread_handoff_invoked",
     "parse_handoff_note_fields",
     "previous_complete_note",
