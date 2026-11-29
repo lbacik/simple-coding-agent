@@ -11,12 +11,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from simple_coding_agent.completion import AttemptOutcome
-from simple_coding_agent.lifecycle import (
-    _build_emergency_handoff_note,
-    _extract_recovered_handoff_note,
-    _is_complete_handoff_note,
-    _recovered_note_names_expected_work,
-    _validate_handoff_note,
+from simple_coding_agent.handoff_note import (
+    build_emergency_handoff_note as _build_emergency_handoff_note,
+    extract_recovered_handoff_note as _extract_recovered_handoff_note,
+    is_complete_handoff_note as _is_complete_handoff_note,
+    recovered_note_names_expected_work as _recovered_note_names_expected_work,
+    validate_handoff_note as _validate_handoff_note,
 )
 from simple_coding_agent.model_execution import (
     ModelExecution,
