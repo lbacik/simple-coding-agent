@@ -171,7 +171,7 @@ from simple_coding_agent.handoff_note import (
     emit_handoff_note_events as _emit_handoff_note_events,
     extract_recovered_handoff_note as _extract_recovered_handoff_note,
     git_diff_stat as _git_diff_stat,
-    is_complete_handoff_note as _is_complete_handoff_note,  # noqa: F401  # re-exported; tests import it from lifecycle
+    is_operator_request_note as _is_operator_request_note,
     last_check_call as _last_check_call,
     main_thread_handoff_invoked as _main_thread_handoff_invoked,
     parse_handoff_note_fields as _parse_handoff_note_fields,
@@ -366,11 +366,6 @@ class AttemptEvidence:
 #: the first few are quoted so the detail stays a one-screen operator hint.
 _DIRTY_PATH_DISPLAY_LIMIT = 5
 
-# ``_OPERATOR_HANDOFF_REASON``, ``OperatorHandoffControl`` and
-# ``_ControlOperatorHandoff`` live in the deep modules (issue #112) and are
-# imported above: the handoff-note reason from ``handoff_note``, the request
-# lifecycle (including the single acceptance-time parser) from
-# ``operator_handoff``.
 
 
 class AttemptTracker(Protocol):
@@ -6302,8 +6297,9 @@ class AgentLifecycle:
             text = _read_handoff_note(working_directory, issue_number)
         except Exception as error:
             return False, f"the handoff note could not be read ({_exception_detail(error)})"
-        fields = _parse_handoff_note_fields(text if isinstance(text, str) else "")
-        if fields.get("reason") != _OPERATOR_HANDOFF_REASON:
+        text = text if isinstance(text, str) else ""
+        if not _is_operator_request_note(text):
+            fields = _parse_handoff_note_fields(text)
             return (
                 False,
                 f"the note cites reason {fields.get('reason')!r} instead of"

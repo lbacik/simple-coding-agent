@@ -1,15 +1,14 @@
 """The Operator handoff deep module (issue #112).
 
-Interprets the handoff request lifecycle the ControlStore persists: the
-request lifecycle (accepted → delivering → begun → complete / not
-fulfilled), the deadlines computed *and* parsed in one place, and the
-verdict handed to the executor (``fallback`` / ``expire``) and to the
-lifecycle (complete / fail / hold).
+Interprets the Operator Handoff command the ControlStore persists: its
+lifecycle (accepted → delivering → begun → completed / not fulfilled), the
+deadlines computed *and* parsed in one place, the due action handed to the
+executor (``fallback`` / ``expire``), and the verdict handed to the Finalize
+attempt policies (owned / failed / hold).
 
 The ControlStore remains the persistence and transition boundary; this
-module interprets the snapshots it persists, owns deadlines (computed and
-parsed in one place) and verdicts, and exposes the narrow executor ports.
-The clock is an injected port so tests run on a fake clock against a real
+module interprets the snapshots it persists. Every time-dependent function
+takes ``now`` explicitly, so tests run on a fake clock against a real
 sqlite ControlStore in tmp.
 """
 
@@ -37,11 +36,6 @@ OPERATOR_HANDOFF_DELIVERY_WINDOW_SECONDS = 60
 
 #: Narrow verdict handed to the lifecycle after finalization.
 HandoffVerdict = Literal["owned", "failed", "hold"]
-
-#: Wall-clock port. Production passes ``datetime.now(UTC)``; tests pass a
-#: fake clock.
-Clock = Callable[[], datetime]
-
 
 @dataclass(frozen=True)
 class OperatorHandoff:
@@ -76,9 +70,8 @@ class OperatorHandoffControl(Protocol):
 def parse_operator_accepted_at(value: object) -> datetime | None:
     """Parse a control ``accepted_at`` timestamp for executor windows.
 
-    This is the single parser for handoff acceptance times: deadlines are
-    computed *and* re-parsed here so ``lifecycle.py`` no longer parses them
-    again beside ``control.py``.
+    This is the single parser for Operator Handoff acceptance times; the
+    deadlines, publish budget and completion cause all read through it.
     """
 
     if not isinstance(value, str) or not value.strip():
@@ -436,7 +429,6 @@ __all__ = [
     "HANDOFF_MODEL_DEADLINE_SECONDS",
     "HANDOFF_PUBLICATION_ALLOWANCE_SECONDS",
     "OPERATOR_HANDOFF_DELIVERY_WINDOW_SECONDS",
-    "Clock",
     "ControlOperatorHandoff",
     "HandoffVerdict",
     "OperatorHandoff",

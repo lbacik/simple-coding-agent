@@ -153,11 +153,6 @@ class RecoveryHold:
     reason: str
 
 
-# Operator-handoff timing lives in the Operator handoff module (issue #112):
-# the model must finish its local handoff work within 240 seconds, and the
-# driving process gets at most a further 120 seconds to confirm publication
-# (360 total). Restart never resets these bounds; they are recomputed from
-# the original ``accepted_at`` on every read.
 _STORE_FILENAME = "control.sqlite3"
 _STOP_KIND = "stop"
 _STOP_AFTER_KIND = "stop_after"
