@@ -8,6 +8,7 @@ import copy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 import os
 from pathlib import Path
 import random
@@ -59,7 +60,16 @@ from simple_coding_agent.completion import (
     parse_review_findings,
 )
 from simple_coding_agent.config import RepositoryProfile
-from simple_coding_agent.finalization import AttemptCompletionStore, CompletionStoreError
+from simple_coding_agent.finalization import (
+    AttemptCompletionStore,
+    AttemptFinalizer,
+    CompletionStoreError,
+    FinalizationEffects,
+    FinalizationMode,
+    FinalizeRequest,
+    Held,
+    PublicationState,
+)
 from simple_coding_agent.unpushed_revision import (
     RECOVERY_ALREADY_PUBLISHED,
     RECOVERY_PRESERVED,
@@ -3514,88 +3524,35 @@ class AgentLifecycle:
                 " handoff record could not be verified); the hold remains."
                 f" {hold_suffix}"
             )
-        try:
-            self._release(claim, outcome, checkpoint)
-        except Exception as error:
-            return False, (
-                f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" issue release failed ({_exception_detail(error)});"
-                " the hold remains."
-                f" {hold_suffix}"
-            )
-        try:
-            retain_branch = getattr(published, "branch_url", None) is None and (
-                has_commits
-                and (
-                    outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
-                    or (
-                        outcome is AttemptOutcome.INCOMPLETE
-                        and decision.publication_path is PublicationPath.PARTIAL
-                    )
+        retain_branch = (
+            getattr(published, "branch_url", None) is None
+            and has_commits
+            and (
+                outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
+                or (
+                    outcome is AttemptOutcome.INCOMPLETE
+                    and decision.publication_path is PublicationPath.PARTIAL
                 )
             )
-            self._workspace.cleanup(
-                base_branch=profile.base_branch,
-                prepared=prepared,
-                # comment_posted is True here (the unconfirmed path returned
-                # above), so only genuinely unpublished work retains.
-                retain_branch=bool(retain_branch),
-                issue_number=claim.issue.number,
-                attempt_id=attempt_id,
-            )
-            self._observe_and_remember_workspace_dirty(attempt_id)
-        except DirtyWorkspaceError as error:
-            # Cleanup refused to leave the attempt branch while the tree is
-            # dirty: the hold remains with everything preserved for
-            # operator inspection. Unlike the attempt paths this does not
-            # exit the process: recovery retry is an operator command, and
-            # the failed result below already keeps the hold in place.
-            self._emit_workspace_hold(claim.issue.number, error)
-            return False, (
-                f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" local cleanup failed ({_exception_detail(error)});"
-                " the hold remains."
-                f" {hold_suffix}"
-            )
-        except Exception as error:
-            return False, (
-                f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" local cleanup failed ({_exception_detail(error)});"
-                " the hold remains."
-                f" {hold_suffix}"
-            )
-        try:
-            archive = self._archive_for(claim.issue.number, attempt_id)
-            self._commit_finalization(
-                checkpoint,
-                claim.issue.number,
-                prepared.branch,
-                outcome,
-                archive,
-            )
-            self._resolve_pending_handoff(
-                issue_number=claim.issue.number,
-                attempt_id=attempt_id,
+        )
+        result = self._attempt_finalizer(checkpoint, claim=claim).finalize(
+            FinalizeRequest(
                 outcome=outcome,
+                publication=PublicationState(confirmed=True),
                 prepared=prepared,
+                base_branch=profile.base_branch,
+                retain_branch=retain_branch,
+                mode=FinalizationMode.RECOVERY_RETRY,
             )
-        except SystemExit as error:
+        )
+        if isinstance(result, Held):
             return False, (
                 f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" accounting is held ({_exception_detail(error)});"
-                " the hold remains."
-                f" {hold_suffix}"
-            )
-        except Exception as error:
-            return False, (
-                f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" accounting failed ({_exception_detail(error)});"
-                " the hold remains."
-                f" {hold_suffix}"
+                f" {result.detail}; the hold remains. {hold_suffix}"
             )
         return True, (
             f"recovery retry for attempt {attempt_id} completed;"
-            f" issue #{issue_number} finalized with outcome {outcome.value};"
+            f" issue #{issue_number} finalized with outcome {result.outcome.value};"
             " the hold is cleared"
         )
 
@@ -3749,64 +3706,23 @@ class AgentLifecycle:
                 " the result comment could not be confirmed on GitHub;"
                 " the hold remains and no work was discarded."
             )
-        try:
-            # Plain release only: never add ``round-finished`` here, so the
-            # release never claims a successful handoff. The comment above
-            # already states the actual outcome and the failure.
-            self._tracker.release_attempt(
-                claim.issue.number, "ready-for-agent", claim.assignment.assignee_id
-            )
-        except Exception as error:
-            return False, (
-                f"recovery release for attempt {attempt_id} not fulfilled:"
-                f" issue release failed ({_exception_detail(error)});"
-                " the hold remains and no work was discarded."
-            )
-        try:
-            self._workspace.cleanup(
-                base_branch=profile.base_branch,
-                prepared=prepared,
-                retain_branch=True,
-                issue_number=claim.issue.number,
-                attempt_id=attempt_id,
-            )
-        except Exception as error:
-            return False, (
-                f"recovery release for attempt {attempt_id} not fulfilled:"
-                f" local cleanup failed ({_exception_detail(error)});"
-                " the hold remains and no work was discarded."
-            )
-        try:
-            archive = self._archive_for(claim.issue.number, attempt_id)
-            self._commit_finalization(
-                checkpoint,
-                claim.issue.number,
-                branch,
-                actual_outcome,
-                archive,
-                released=True,
-            )
-            self._resolve_pending_handoff(
-                issue_number=claim.issue.number,
-                attempt_id=attempt_id,
+        result = self._attempt_finalizer(checkpoint, claim=claim).finalize(
+            FinalizeRequest(
                 outcome=actual_outcome,
+                publication=PublicationState(confirmed=True),
                 prepared=prepared,
+                base_branch=profile.base_branch,
+                mode=FinalizationMode.RECOVERY_RELEASE,
             )
-        except SystemExit as error:
+        )
+        if isinstance(result, Held):
             return False, (
                 f"recovery release for attempt {attempt_id} not fulfilled:"
-                f" accounting is held ({_exception_detail(error)});"
-                " the hold remains and no work was discarded."
-            )
-        except Exception as error:
-            return False, (
-                f"recovery release for attempt {attempt_id} not fulfilled:"
-                f" accounting failed ({_exception_detail(error)});"
-                " the hold remains and no work was discarded."
+                f" {result.detail}; the hold remains and no work was discarded."
             )
         return True, (
             f"recovery release for attempt {attempt_id} completed;"
-            f" issue #{issue_number} released with outcome {actual_outcome.value};"
+            f" issue #{issue_number} released with outcome {result.outcome.value};"
             f" retained work secured at {saved_at}; the hold is cleared"
         )
 
@@ -5744,98 +5660,23 @@ class AgentLifecycle:
                 comment_posted = False
             raise
         finally:
-            # Durable completion boundary: the attempt is finalized only when
-            # its outcome is published (confirmed comment), the issue is
-            # released, and local cleanup is durable. Anything short of that
-            # keeps the checkpoint, branch, and entire working tree —
-            # including dirty and untracked work — for recovery or inspection.
-            # Cleanup itself never deletes branches, and deletes files only
-            # for reproducible artifacts the attempt branch ignored but the
-            # base branch exposes as untracked; unexplained work is preserved.
-            # A failed operator handoff holds the same boundary: the result
-            # comment is already published truthfully, but the issue stays
-            # assigned and the checkpoint, branch, and working tree stay
-            # retained for `recovery retry` or `recovery release` instead of
-            # finalizing. The hold is checked before release and again before
-            # the ledger commit, so slow remote steps cannot slip a deadline
-            # past the verdict.
-            hold = comment_posted and self._hold_failed_handoff(
-                issue_number=claim.issue.number,
-                attempt_id=checkpoint.started_at,
-                outcome=outcome,
+            # The durable completion boundary lives in one module
+            # (``simple_coding_agent.finalization.AttemptFinalizer``):
+            # first handoff hold check, release, cleanup, second hold
+            # check, ledger commit, handoff resolution. Anything short of
+            # finalized keeps the checkpoint, branch, and working tree for
+            # recovery or inspection.
+            self._finalize_live_attempt(
+                claim=claim,
+                checkpoint=checkpoint,
                 prepared=prepared,
+                outcome=outcome,
+                comment_posted=comment_posted,
+                retain_branch=retain_branch,
+                profile=profile,
                 publication_started_at=publication_started_at,
+                archive=archive,
             )
-            released = False
-            try:
-                if comment_posted and not hold:
-                    self._release(claim, outcome, checkpoint)
-                    released = True
-            finally:
-                cleanup_ok = prepared is None
-                try:
-                    if prepared is not None and not hold:
-                        self._workspace.cleanup(
-                            base_branch=profile.base_branch if profile is not None else "main",
-                            prepared=prepared,
-                            retain_branch=retain_branch or not comment_posted,
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                        )
-                        cleanup_ok = True
-                        self._observe_and_remember_workspace_dirty(
-                            checkpoint.started_at
-                        )
-                except DirtyWorkspaceError as error:
-                    # Cleanup refused to leave the attempt branch while the
-                    # tree is dirty: hold intake with everything preserved
-                    # for operator inspection instead of carrying uncommitted
-                    # work onto the base or claiming further issues.
-                    self._hold_dirty_workspace(claim.issue.number, error)
-                finally:
-                    if comment_posted and released and cleanup_ok and not hold:
-                        # Publication already confirmed (comment posted) before
-                        # release began: only the whole-command budget still
-                        # applies, not the concluded publication window.
-                        # Cleanup has checked the base back out, so the note
-                        # is not re-read from the tree: the check before
-                        # release already validated it on the attempt's tree.
-                        hold = self._hold_failed_handoff(
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                            outcome=outcome,
-                            prepared=None,
-                            publication_started_at=publication_started_at,
-                            check_allowance=False,
-                        )
-                    if comment_posted and released and cleanup_ok and not hold:
-                        self._commit_finalization(
-                            checkpoint, claim.issue.number, prepared.branch
-                            if prepared is not None else f"agent/issue-{claim.issue.number}",
-                            outcome, archive,
-                        )
-                        self._resolve_pending_handoff(
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                            outcome=outcome,
-                            prepared=None,  # tree already cleaned up
-                            publication_started_at=publication_started_at,
-                            check_allowance=False,
-                        )
-                    else:
-                        self._event_log(
-                            "attempt_finalization_held",
-                            "Publication, release, or cleanup is unconfirmed, or a failed"
-                            " operator handoff owns this attempt; the branch, "
-                            "checkpoint, and working tree are preserved for recovery.",
-                            level="WARNING",
-                            issue_number=claim.issue.number,
-                        )
-                    # The attempt's processing is finished (finalized or held
-                    # for recovery); a later resume sees a retained checkpoint
-                    # here instead of an active attempt.
-                    with self._control_lock:
-                        self._attempt_processing = False
         self._active_issue_number = None
         return LifecycleResult(LifecycleStatus.ATTEMPTED, outcome)
 
@@ -6731,52 +6572,144 @@ class AgentLifecycle:
             issue_number=issue_number,
         )
 
-    def _commit_finalization(
+    def _finalize_live_attempt(
         self,
-        checkpoint: object,
-        issue_number: int,
-        branch: str,
+        *,
+        claim: Claim,
+        checkpoint: AttemptCheckpoint,
+        prepared: PreparedAttempt | None,
+        outcome: AttemptOutcome,
+        comment_posted: bool,
+        retain_branch: bool,
+        profile: RepositoryProfile | None,
+        publication_started_at: datetime | None,
+        archive: AttemptArchive | None,
+    ) -> None:
+        try:
+            result = self._attempt_finalizer(checkpoint, claim=claim, archive=archive).finalize(
+                FinalizeRequest(
+                    outcome=outcome,
+                    publication=PublicationState(comment_posted, publication_started_at),
+                    prepared=prepared,
+                    base_branch=profile.base_branch if profile is not None else "main",
+                    retain_branch=retain_branch,
+                )
+            )
+            if isinstance(result, Held) and result.error is not None:
+                raise result.error
+        finally:
+            with self._control_lock:
+                self._attempt_processing = False
+
+    def _attempt_finalizer(
+        self,
+        checkpoint: AttemptCheckpoint,
+        *,
+        claim: Claim | None = None,
+        archive: AttemptArchive | None = None,
+    ) -> AttemptFinalizer:
+        issue_number = checkpoint.issue_number
+        attempt_id = checkpoint.started_at
+
+        def release(outcome: AttemptOutcome, mode: FinalizationMode) -> None:
+            assert claim is not None
+            if mode is FinalizationMode.RECOVERY_RELEASE:
+                # Plain release does not advertise a successful handoff.
+                self._tracker.release_attempt(
+                    issue_number, "ready-for-agent", claim.assignment.assignee_id
+                )
+            else:
+                self._release(claim, outcome, checkpoint)
+
+        def cleanup(
+            prepared: PreparedAttempt, base_branch: str, retain_branch: bool, mode: FinalizationMode
+        ) -> None:
+            self._workspace.cleanup(
+                base_branch=base_branch,
+                prepared=prepared,
+                retain_branch=retain_branch,
+                issue_number=issue_number,
+                attempt_id=attempt_id,
+            )
+            if mode is not FinalizationMode.RECOVERY_RELEASE:
+                self._observe_and_remember_workspace_dirty(attempt_id)
+
+        def workspace_held(error: DirtyWorkspaceError, mode: FinalizationMode) -> None:
+            if mode is FinalizationMode.NORMAL:
+                self._hold_dirty_workspace(issue_number, error)
+            elif mode is FinalizationMode.RECOVERY_RETRY:
+                self._emit_workspace_hold(issue_number, error)
+
+        def write_outcome(outcome: AttemptOutcome) -> str:
+            nonlocal archive
+            if archive is None:
+                archive = self._archive_for(issue_number, attempt_id)
+            self._record_terminal_outcome(outcome, attempt_id, issue_number=issue_number)
+            completed_at = self._write_outcome(
+                archive, outcome, attempt_id,
+                issue_number=issue_number,
+                issue_title=checkpoint.issue_title,
+            )
+            self._backfill_archived_pull_request(archive, attempt_id)
+            return completed_at
+
+        def finish_completion(outcome: AttemptOutcome, completed_at: str, released: bool) -> None:
+            self._finish_attempt_completion(
+                checkpoint, outcome, archive, completed_at, released=released
+            )
+
+        def finish_replay() -> None:
+            self._seal_archive_and_emit(
+                self._archive_for(issue_number, attempt_id), attempt_id, issue_number=issue_number
+            )
+            self._telemetry_finish()
+
+        return AttemptFinalizer(
+            checkpoint=checkpoint,
+            ledger=self._completion_store,
+            attempt_state=self._attempt_state,
+            effects=FinalizationEffects(
+                release=release,
+                cleanup=cleanup,
+                check_handoff=partial(
+                    self._hold_failed_handoff, issue_number=issue_number, attempt_id=attempt_id
+                ),
+                resolve_handoff=partial(
+                    self._resolve_pending_handoff, issue_number=issue_number, attempt_id=attempt_id
+                ),
+                write_outcome=write_outcome,
+                finish_completion=finish_completion,
+                record_control=partial(self._record_control_finalization, attempt_id),
+                handoff_owned=partial(self._handoff_owned_by_attempt, attempt_id),
+                finish_replay=finish_replay,
+                workspace_held=workspace_held,
+                report_hold=partial(
+                    self._event_log, "attempt_finalization_held",
+                    level="WARNING", issue_number=issue_number,
+                ),
+                resolution_unavailable=lambda error: self._event_log(
+                    "operator_handoff_resolution_unavailable",
+                    f"{_exception_detail(error)} The pending handoff keeps waiting;",
+                    level="ERROR",
+                    issue_number=issue_number,
+                ),
+            ),
+        )
+
+    def _finish_attempt_completion(
+        self,
+        checkpoint: AttemptCheckpoint,
         outcome: AttemptOutcome,
         archive: AttemptArchive | None,
-        released: bool = False,
+        completed_at: str,
+        *,
+        released: bool,
     ) -> None:
-        """Record the durable completion boundary, then remove the checkpoint.
-
-        Accounting and the outcome archive precede the ledger entry, which is
-        written immediately before the control accounting transaction. The
-        at-most-once stop-plan decrement, the ``stopped`` transition, and the
-        stop-command completion commit in one control transaction keyed by
-        the stable attempt ID, immediately before checkpoint removal. A crash
-        before the ledger entry replays safely on restart: publication is
-        deduplicated by the attempt marker, release re-reads remote state
-        before mutating, and accounting is keyed by the stable attempt ID. A
-        crash between the ledger entry or the control transaction and
-        checkpoint removal is reconciled as "already finalized, only count
-        once and delete" instead of replaying the result comment, the issue
-        release, or the accounting. Checkpoint deletion alone is never
-        evidence of completion.
-        """
-
+        # The completion ledger already covers publication, release, and
+        # cleanup. Record control accounting before deleting the checkpoint,
+        # then seal the archive after its final write.
         attempt_id = checkpoint.started_at
-        self._record_terminal_outcome(outcome, attempt_id, issue_number=issue_number)
-        issue_title = getattr(checkpoint, "issue_title", None)
-        if not isinstance(issue_title, str) or not issue_title:
-            issue_title = None
-        completed_at = self._write_outcome(
-            archive,
-            outcome,
-            attempt_id,
-            issue_number=issue_number,
-            issue_title=issue_title,
-        )
-        self._backfill_archived_pull_request(archive, attempt_id)
-        if self._completion_store is not None:
-            self._completion_store.record(
-                attempt_id=attempt_id,
-                issue_number=issue_number,
-                branch=branch,
-                outcome=outcome,
-            )
+        issue_number = checkpoint.issue_number
         if not self._verdict_already_announced(checkpoint, attempt_id):
             # No verdict was recorded at publication (an attempt interrupted
             # before publication returned, or an older checkpoint): the
@@ -6809,7 +6742,7 @@ class AgentLifecycle:
             self._last_finished_summary(
                 attempt_id,
                 issue_number,
-                issue_title,
+                checkpoint.issue_title,
                 outcome,
                 completed_at,
                 archive,
@@ -7097,10 +7030,7 @@ class AgentLifecycle:
         if checkpoint is None:
             return None
         try:
-            finalized = (
-                self._completion_store is not None
-                and self._completion_store.is_finalized(checkpoint.started_at)
-            )
+            finalized = self._attempt_finalizer(checkpoint).replay()
         except CompletionStoreError as error:
             # An unreadable completion ledger is operator-repairable like
             # an unreadable checkpoint: hold without exiting rather than
@@ -7123,56 +7053,7 @@ class AgentLifecycle:
             )
             self._active_issue_number = None
             return None
-        if finalized:
-            # The previous process finalized every boundary step and recorded
-            # the attempt, then crashed before removing the checkpoint.
-            # Replaying any side effect here would duplicate the result
-            # comment, the issue release, or the completed-attempt accounting,
-            # so the saved accounting is applied at most once and only the
-            # leftover checkpoint is removed. A stop plan that waited for
-            # this attempt completes here: its whole boundary is durable.
-            if self._completion_store is not None:
-                completions = self._completion_store.read_all()
-                terminal = completions.get(checkpoint.started_at)
-                if terminal is not None:
-                    self._record_control_finalization(
-                        checkpoint.started_at, terminal.outcome
-                    )
-                    # The previous process recorded every boundary but may
-                    # have crashed before resolving the handoff it waited
-                    # for; without a prepared tree prior validation stands.
-                    handoff_failed = self._resolve_pending_handoff(
-                        issue_number=checkpoint.issue_number,
-                        attempt_id=checkpoint.started_at,
-                        outcome=terminal.outcome,
-                        prepared=None,
-                    )
-                    if handoff_failed is False and self._handoff_owned_by_attempt(
-                        checkpoint.started_at
-                    ):
-                        # The handoff failed for this attempt: keep the
-                        # leftover checkpoint for operator recovery instead
-                        # of deleting the last handle on the retained work.
-                        self._event_log(
-                            "attempt_finalization_held",
-                            "A failed operator handoff owns this attempt; the branch, "
-                            "checkpoint, and working tree are preserved for recovery.",
-                            level="WARNING",
-                            issue_number=checkpoint.issue_number,
-                        )
-                        self._active_issue_number = None
-                        return None
-            self._attempt_state.delete()
-            # The previous process may have crashed between the checkpoint
-            # removal and the seal: finish the archive boundary now when the
-            # archive is still unsealed. An already Sealed archive is left
-            # untouched, so recovering it writes nothing.
-            self._seal_archive_and_emit(
-                self._archive_for(checkpoint.issue_number, checkpoint.started_at),
-                checkpoint.started_at,
-                issue_number=checkpoint.issue_number,
-            )
-            self._telemetry_finish()
+        if finalized is not None:
             self._active_issue_number = None
             return None
         # The attempt was interrupted before its durable boundary, so a
@@ -7495,92 +7376,23 @@ class AgentLifecycle:
             outcome = AttemptOutcome.INFRASTRUCTURE_ERROR
             raise
         finally:
-            # Same durable completion boundary as the live-attempt path (see
-            # run_once): only a confirmed comment plus a completed release
-            # plus durable cleanup may record the attempt and remove its
-            # checkpoint. Anything else preserves everything for recovery.
-            # A failed operator handoff holds the same boundary: the result
-            # comment is already published truthfully, but the issue stays
-            # assigned and the checkpoint, branch, and working tree stay
-            # retained for `recovery retry` or `recovery release` instead of
-            # finalizing, across restarts with the original deadlines.
-            hold = comment_posted and self._hold_failed_handoff(
-                issue_number=claim.issue.number,
-                attempt_id=checkpoint.started_at,
-                outcome=outcome,
+            # The durable completion boundary lives in one module
+            # (``simple_coding_agent.finalization.AttemptFinalizer``):
+            # first handoff hold check, release, cleanup, second hold
+            # check, ledger commit, handoff resolution. Anything short of
+            # finalized keeps the checkpoint, branch, and working tree for
+            # recovery or inspection.
+            self._finalize_live_attempt(
+                claim=claim,
+                checkpoint=checkpoint,
                 prepared=prepared,
+                outcome=outcome,
+                comment_posted=comment_posted,
+                retain_branch=retain_branch,
+                profile=profile,
                 publication_started_at=publication_started_at,
+                archive=archive,
             )
-            released = False
-            try:
-                if comment_posted and not hold:
-                    self._release(claim, outcome, checkpoint)
-                    released = True
-            finally:
-                cleanup_ok = prepared is None
-                try:
-                    if prepared is not None and not hold:
-                        self._workspace.cleanup(
-                            base_branch=profile.base_branch if profile is not None else "main",
-                            prepared=prepared,
-                            retain_branch=retain_branch or not comment_posted,
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                        )
-                        cleanup_ok = True
-                        self._observe_and_remember_workspace_dirty(
-                            checkpoint.started_at
-                        )
-                except DirtyWorkspaceError as error:
-                    # Cleanup refused to leave the attempt branch while the
-                    # tree is dirty: hold intake with everything preserved
-                    # for operator inspection instead of carrying uncommitted
-                    # work onto the base or claiming further issues.
-                    self._hold_dirty_workspace(claim.issue.number, error)
-                finally:
-                    if comment_posted and released and cleanup_ok and not hold:
-                        # Publication already confirmed (comment posted) before
-                        # release began: only the whole-command budget still
-                        # applies, not the concluded publication window.
-                        # Cleanup has checked the base back out, so the note
-                        # is not re-read from the tree: the check before
-                        # release already validated it on the attempt's tree.
-                        hold = self._hold_failed_handoff(
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                            outcome=outcome,
-                            prepared=None,
-                            publication_started_at=publication_started_at,
-                            check_allowance=False,
-                        )
-                    if comment_posted and released and cleanup_ok and not hold:
-                        self._commit_finalization(
-                            checkpoint, claim.issue.number, prepared.branch
-                            if prepared is not None else checkpoint.branch,
-                            outcome, archive,
-                        )
-                        self._resolve_pending_handoff(
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                            outcome=outcome,
-                            prepared=None,  # tree already cleaned up
-                            publication_started_at=publication_started_at,
-                            check_allowance=False,
-                        )
-                    else:
-                        self._event_log(
-                            "attempt_finalization_held",
-                            "Publication, release, or cleanup is unconfirmed, or a failed"
-                            " operator handoff owns this attempt; the branch, "
-                            "checkpoint, and working tree are preserved for recovery.",
-                            level="WARNING",
-                            issue_number=claim.issue.number,
-                        )
-                    # Reconciliation is finished (finalized or held); a later
-                    # resume sees a retained checkpoint here, not an active
-                    # attempt.
-                    with self._control_lock:
-                        self._attempt_processing = False
         self._active_issue_number = None
         return outcome
 
