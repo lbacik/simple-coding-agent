@@ -5661,7 +5661,7 @@ class AgentLifecycle:
             raise
         finally:
             # The durable completion boundary lives in one module
-            # (``simple_coding_agent.finalization.finalize_attempt``):
+            # (``simple_coding_agent.finalization.AttemptFinalizer``):
             # first handoff hold check, release, cleanup, second hold
             # check, ledger commit, handoff resolution. Anything short of
             # finalized keeps the checkpoint, branch, and working tree for
@@ -7377,7 +7377,7 @@ class AgentLifecycle:
             raise
         finally:
             # The durable completion boundary lives in one module
-            # (``simple_coding_agent.finalization.finalize_attempt``):
+            # (``simple_coding_agent.finalization.AttemptFinalizer``):
             # first handoff hold check, release, cleanup, second hold
             # check, ledger commit, handoff resolution. Anything short of
             # finalized keeps the checkpoint, branch, and working tree for

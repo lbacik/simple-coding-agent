@@ -225,9 +225,48 @@ def test_a_hold_preserves_the_checkpoint_and_skips_the_ledger(
     assert isinstance(result, Held)
     assert (result.reason, result.stage) == (reason, stage)
     assert effects.calls == calls
+    # The live caller re-raises an accounting failure, which reports itself.
+    assert bool(effects.held_messages) is (failure != "accounting_error")
+    assert effects.state.read() == effects.checkpoint
+    assert effects.ledger.read_all() == {}
+
+
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_a_cleanup_error_holds_with_the_error_for_the_live_caller(
+    tmp_path: Path, release_fails: bool
+) -> None:
+    effects = Effects(tmp_path)
+    effects.cleanup_error = OSError("checkout failed")
+    if release_fails:
+        effects.release_error = RuntimeError("release failed")
+
+    result = effects.finalizer().finalize(REQUEST)
+
+    assert isinstance(result, Held)
+    assert (result.reason, result.stage) == (
+        HeldReason.CLEANUP_FAILED,
+        FinalizationStage.CLEANUP,
+    )
+    assert result.error is effects.cleanup_error
+    assert effects.calls == ["pre-release hold", "release", "cleanup"]
     assert effects.held_messages
     assert effects.state.read() == effects.checkpoint
     assert effects.ledger.read_all() == {}
+
+
+def test_a_live_release_error_still_cleans_up_and_is_carried_to_the_caller(
+    tmp_path: Path,
+) -> None:
+    effects = Effects(tmp_path)
+    effects.release_error = RuntimeError("release failed")
+
+    result = effects.finalizer().finalize(REQUEST)
+
+    assert isinstance(result, Held)
+    assert result.error is effects.release_error
+    assert effects.cleanup_args == [
+        (PREPARED, "develop", False, FinalizationMode.NORMAL)
+    ]
 
 
 def test_unconfirmed_publication_cleans_up_but_retains_the_branch(
@@ -371,15 +410,35 @@ def test_replay_preserves_a_checkpoint_owned_by_a_failed_handoff(
     assert effects.state.read() == effects.checkpoint
 
 
-def test_handoff_resolution_error_does_not_turn_a_completion_into_a_hold(
+def test_a_handoff_resolution_error_during_replay_keeps_the_checkpoint(
     tmp_path: Path,
+) -> None:
+    effects = Effects(tmp_path)
+    effects.ledger.record(
+        attempt_id=effects.checkpoint.started_at,
+        issue_number=effects.checkpoint.issue_number,
+        branch=CHECKPOINT_BRANCH,
+        outcome=AttemptOutcome.HANDOFF,
+    )
+    effects.handoff_error = RuntimeError("handoff store temporarily unavailable")
+
+    with pytest.raises(RuntimeError, match="temporarily unavailable"):
+        effects.finalizer().replay()
+
+    assert effects.calls == ["record control", "resolve handoff"]
+    assert effects.state.read() == effects.checkpoint
+
+
+@pytest.mark.parametrize(
+    "mode", [FinalizationMode.NORMAL, FinalizationMode.RECOVERY_RETRY]
+)
+def test_handoff_resolution_error_does_not_turn_a_completion_into_a_hold(
+    tmp_path: Path, mode: FinalizationMode
 ) -> None:
     effects = Effects(tmp_path)
     effects.handoff_error = RuntimeError("handoff store temporarily unavailable")
 
-    result = effects.finalizer().finalize(
-        replace(REQUEST, mode=FinalizationMode.RECOVERY_RETRY)
-    )
+    result = effects.finalizer().finalize(replace(REQUEST, mode=mode))
 
     assert result == Finalized(REQUEST.outcome)
     assert effects.resolution_errors == [effects.handoff_error]

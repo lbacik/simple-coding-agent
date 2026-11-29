@@ -55,7 +55,7 @@ class AttemptCompletionStore:
         return self.get(attempt_id) is not None
 
     def get(self, attempt_id: str) -> AttemptCompletion | None:
-        """Read the recorded verdict for a finalized attempt."""
+        """Read the completion record of a finalized attempt."""
 
         return self._read().get(attempt_id)
 
@@ -285,6 +285,18 @@ class AttemptFinalizer:
     effects: FinalizationEffects
 
     def finalize(self, request: FinalizeRequest) -> Finalized | Held:
+        """Run the closing sequence once, in its fixed order.
+
+        Order: handoff hold check, issue release, workspace cleanup, a second
+        handoff check without the publication allowance, outcome write,
+        ledger entry, completion bookkeeping, and handoff resolution. Anything
+        short of the ledger entry keeps the checkpoint, branch, and working
+        tree for recovery; a crash before the ledger entry replays safely
+        because publication, release, and accounting are idempotent. In
+        ``NORMAL`` mode a failure is returned as ``Held`` carrying the error,
+        which the live caller re-raises; recovery modes report it as text.
+        """
+
         replayed = self.replay()
         if replayed is not None:
             return replayed
@@ -403,12 +415,15 @@ class AttemptFinalizer:
                 error,
             )
         except Exception as error:
+            # The live path re-raises this error, as it did before the
+            # finalizer existed, so it reports no extra retained-attempt event.
             return self._hold(
                 request,
                 HeldReason.ACCOUNTING_FAILED,
                 FinalizationStage.ACCOUNTING,
                 f"accounting failed ({_error_detail(error)})",
                 error,
+                report=False,
             )
         self._resolve_handoff(
             request.outcome,
@@ -419,7 +434,14 @@ class AttemptFinalizer:
         return Finalized(request.outcome)
 
     def replay(self) -> Finalized | Held | None:
-        """Settle an already recorded attempt without replaying its remote effects."""
+        """Settle an already recorded attempt without replaying its remote effects.
+
+        A ledger entry proves publication, release, and cleanup finished, so a
+        crash between the ledger write and checkpoint removal only applies the
+        control accounting (keyed by the stable attempt ID, so at most once),
+        resolves a pending handoff, removes the checkpoint, and seals the
+        archive. Returns None when the attempt is not recorded yet.
+        """
 
         previous = (
             self.ledger.get(self.checkpoint.started_at)
@@ -434,7 +456,15 @@ class AttemptFinalizer:
             return Finalized(previous.outcome)
 
         self.effects.record_control(previous.outcome)
-        resolved = self._resolve_handoff(previous.outcome)
+        # Unlike the post-commit resolution in ``finalize``, an error here
+        # propagates: the leftover checkpoint is the last handle on retained
+        # work, so it stays until a later replay resolves the handoff.
+        resolved = self.effects.resolve_handoff(
+            outcome=previous.outcome,
+            prepared=None,
+            publication_started_at=None,
+            check_allowance=False,
+        )
         if resolved is False and self.effects.handoff_owned():
             detail = (
                 "A failed operator handoff owns this attempt; the branch, "
@@ -453,9 +483,9 @@ class AttemptFinalizer:
         self,
         outcome: AttemptOutcome,
         *,
-        prepared: PreparedAttempt | None = None,
-        started_at: datetime | None = None,
-        check_allowance: bool = False,
+        prepared: PreparedAttempt | None,
+        started_at: datetime | None,
+        check_allowance: bool,
     ) -> bool | None:
         try:
             return self.effects.resolve_handoff(
@@ -484,8 +514,10 @@ class AttemptFinalizer:
         stage: FinalizationStage,
         detail: str,
         error: BaseException | None = None,
+        *,
+        report: bool = True,
     ) -> Held:
-        if request.mode is FinalizationMode.NORMAL:
+        if report and request.mode is FinalizationMode.NORMAL:
             self.effects.report_hold(
                 "Publication, release, or cleanup is unconfirmed, or a failed"
                 " operator handoff owns this attempt; the branch, checkpoint, "
