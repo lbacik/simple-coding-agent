@@ -1202,3 +1202,135 @@ def test_startup_reconciliation_with_a_missing_issue_stays_fatal_despite_dirt(
         lifecycle.run_once()
 
     assert AttemptStateStore(tmp_path).read() is not None
+
+
+# ---------------------------------------------------------------------------
+# issue #111: startup reconciliation and recovery retry infer alike
+# ---------------------------------------------------------------------------
+
+
+def _inference_lifecycle(root: Path, *, commits: int):
+    """A lifecycle over a retained MODEL_RUNNING/PUSHING attempt in ``root``."""
+
+    from simple_coding_agent.observability import AttemptArchive
+
+    root.mkdir()
+    events: list[str] = []
+    workspace = InMemoryWorkspace(root / "workspace", issue_number=24)
+    for index in range(commits):
+        workspace.model_commit(f"work {index}")
+    publisher = FakePublisher()
+    lifecycle = AgentLifecycle(
+        tracker=_default_tracker(),
+        attempt_state=AttemptStateStore(root),
+        workspace=workspace,
+        profile_loader=lambda _: type("Profile", (), {"base_branch": "main"})(),
+        publisher=publisher,
+        attempt_runner=lambda c, p, pr: None,
+        control_store=ControlStore(root),
+        completion_store=AttemptCompletionStore(root),
+        sleeper=lambda seconds: None,
+        repository="owner/repo",
+        event_log=lambda event, detail="", level="INFO", issue_number=None: events.append(
+            event
+        ),
+        attempt_archive_factory=lambda issue_number, started_at: AttemptArchive(
+            root, issue_number=issue_number, started_at=started_at
+        ),
+    )
+    return lifecycle, publisher, events
+
+
+def _retain(root: Path, phase: AttemptPhase, *, final_check_started: bool):
+    from simple_coding_agent.observability import AttemptArchive
+
+    checkpoint = start_checkpoint(root, phase)
+    assert checkpoint is not None
+    if final_check_started:
+        AttemptArchive(root, issue_number=24, started_at=checkpoint.started_at).write_attempt(
+            {"final_check_started": "2026-09-24T08:15:00Z"}
+        )
+    return checkpoint
+
+
+@pytest.mark.parametrize(
+    ("phase", "commits", "final_check_started"),
+    [
+        (AttemptPhase.MODEL_RUNNING, 1, True),
+        (AttemptPhase.MODEL_RUNNING, 1, False),
+        (AttemptPhase.MODEL_RUNNING, 0, False),
+        (AttemptPhase.MODEL_RUNNING, 0, True),
+        (AttemptPhase.PUSHING, 1, False),
+        (AttemptPhase.PUBLISHING, 0, False),
+    ],
+)
+def test_startup_and_retry_publish_the_same_inferred_decision(
+    tmp_path: Path, phase: AttemptPhase, commits: int, final_check_started: bool
+) -> None:
+    startup, startup_publisher, _ = _inference_lifecycle(
+        tmp_path / "startup", commits=commits
+    )
+    _retain(tmp_path / "startup", phase, final_check_started=final_check_started)
+    startup.run_once()
+
+    retry, retry_publisher, _ = _inference_lifecycle(
+        tmp_path / "retry", commits=commits
+    )
+    checkpoint = _retain(tmp_path / "retry", phase, final_check_started=final_check_started)
+    retry.submit_recovery_retry("req-parity", checkpoint.started_at)
+
+    assert startup_publisher.requests, "startup published nothing"
+    assert retry_publisher.requests, "retry published nothing"
+    assert retry_publisher.requests[0].decision == startup_publisher.requests[0].decision
+
+
+def test_only_startup_reports_an_interrupted_final_check(tmp_path: Path) -> None:
+    """The shared inference emits nothing; the event stays a startup effect."""
+
+    startup, _, startup_events = _inference_lifecycle(
+        tmp_path / "startup", commits=1
+    )
+    _retain(tmp_path / "startup", AttemptPhase.MODEL_RUNNING, final_check_started=True)
+    startup.run_once()
+
+    retry, _, retry_events = _inference_lifecycle(
+        tmp_path / "retry", commits=1
+    )
+    checkpoint = _retain(
+        tmp_path / "retry", AttemptPhase.MODEL_RUNNING, final_check_started=True
+    )
+    retry.submit_recovery_retry("req-final-check", checkpoint.started_at)
+
+    assert "final_check_interrupted" in startup_events
+    assert "final_check_interrupted" not in retry_events
+    # An interrupted final check never advances the checkpoint to pushing.
+    assert "attempt_phase_transitioned" not in startup_events
+    assert "attempt_phase_transitioned" not in retry_events
+
+
+@pytest.mark.parametrize("entry", ["startup", "retry"])
+def test_preserved_model_commits_advance_the_checkpoint_to_pushing(
+    tmp_path: Path, entry: str
+) -> None:
+    lifecycle, publisher, events = _inference_lifecycle(
+        tmp_path / entry, commits=1
+    )
+    checkpoint = _retain(tmp_path / entry, AttemptPhase.MODEL_RUNNING, final_check_started=False)
+    phases: list[AttemptPhase] = []
+    original = publisher.publish
+
+    def publish(request: object):
+        current = AttemptStateStore(tmp_path / entry).read()
+        assert current is not None
+        phases.append(current.phase)
+        return original(request)
+
+    publisher.publish = publish  # type: ignore[method-assign]
+
+    if entry == "startup":
+        lifecycle.run_once()
+    else:
+        lifecycle.submit_recovery_retry("req-advance", checkpoint.started_at)
+
+    assert events.count("attempt_phase_transitioned") >= 1
+    assert phases and phases[0] is not AttemptPhase.MODEL_RUNNING

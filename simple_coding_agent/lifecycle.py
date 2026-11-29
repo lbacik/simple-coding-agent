@@ -16,7 +16,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from simple_coding_agent.attempt_state import (
     ATTEMPT_KIND_CONFLICT,
@@ -28,9 +28,6 @@ from simple_coding_agent.attempt_state import (
     RecordedVerdict,
 )
 from simple_coding_agent.attempt_workspace import AttemptWorkspace, ConflictState
-
-if TYPE_CHECKING:
-    from simple_coding_agent.recovery import RetryEvidence
 from simple_coding_agent.control import (
     ActiveAttemptInfo,
     CommandAcknowledgement,
@@ -190,8 +187,22 @@ from simple_coding_agent.recovery import (
     REQUEUE_SOURCE_AUTOMATIC,
     REQUEUE_SOURCE_CONFLICT,
     REQUEUE_SOURCE_HUMAN,
+    ConflictEvidence,
+    HandoffNoteEvidence,
+    ReleaseEvidence,
+    RetryEvidence,
+    SharedRecordEvidence,
+    dirty_tree_snapshot,
     filter_prompt_comments,
+    final_check_interrupted,
+    infer_conflict_reason,
+    infer_release_outcome,
+    infer_retry_decision,
+    infer_shared_hold,
+    publication_progress,
     requeue_source_for_labels,
+    retained_snapshot,
+    startup_unreadable_snapshot,
 )
 from simple_coding_agent.telemetry import (
     CONTROL_LOCK_TIMEOUT_SECONDS,
@@ -3393,7 +3404,7 @@ class AgentLifecycle:
             )
         try:
             decision, details, note_sha, has_commits = self._infer_retry_decision(
-                checkpoint, claim, prepared
+                checkpoint, claim, prepared, at_startup=False
             )
         except Exception as error:
             return False, (
@@ -3799,7 +3810,12 @@ class AgentLifecycle:
         )
 
     def _collect_retry_evidence(
-        self, checkpoint: AttemptCheckpoint, claim: Claim, prepared: PreparedAttempt
+        self,
+        checkpoint: AttemptCheckpoint,
+        claim: Claim,
+        prepared: PreparedAttempt,
+        *,
+        at_startup: bool,
     ) -> RetryEvidence:
         """Gather workspace evidence for retained-attempt retry inference.
 
@@ -3807,106 +3823,103 @@ class AgentLifecycle:
         decision lives in :func:`recovery.infer_retry_decision`. Emits the
         handoff-note validation events so startup reconciliation and
         recovery retry observe the same validation.
+
+        Startup reconciliation never read commits for an attempt that did
+        not reach model execution (it reports no commits there), while
+        ``recovery retry`` always did; ``at_startup`` keeps that
+        difference.
         """
 
-        from simple_coding_agent.recovery import RetryEvidence
-
-        archive = self._archive_for(claim.issue.number, checkpoint.started_at)
+        phase = checkpoint.phase
+        reached_model = phase in (
+            AttemptPhase.MODEL_RUNNING,
+            AttemptPhase.PUSHING,
+            AttemptPhase.PUBLISHING,
+        )
+        if at_startup and not reached_model:
+            return RetryEvidence(phase=phase, has_commits=False)
         commits = self._workspace.commits_added(prepared)
         has_commits = bool(commits)
-        if checkpoint.phase is AttemptPhase.MODEL_RUNNING:
+        if phase is AttemptPhase.MODEL_RUNNING:
+            # The archive is read only when it can change the inference.
+            archive = (
+                self._archive_for(claim.issue.number, checkpoint.started_at)
+                if has_commits
+                else None
+            )
             return RetryEvidence(
-                phase=checkpoint.phase,
+                phase=phase,
                 has_commits=has_commits,
-                final_check_interrupted=_final_check_was_interrupted(archive),
+                final_check_interrupted=final_check_interrupted(
+                    archive.read_attempt() if archive is not None else None
+                ),
             )
-        if checkpoint.phase in (AttemptPhase.PUSHING, AttemptPhase.PUBLISHING):
-            note_commit = self._workspace.handoff_note_commit(
-                prepared, claim.issue.number, attempt_id=checkpoint.started_at
-            )
-            if note_commit is not None:
-                validation = _validate_handoff_note(
-                    note_commit,
-                    commits,
-                    claim.issue.number,
-                    self._workspace.working_directory,
-                    prepared.base_revision,
-                    note_commit_revisions=_this_attempt_note_commit_revisions(
-                        self._workspace,
-                        prepared,
-                        claim.issue.number,
-                        checkpoint.started_at,
-                    ),
-                )
-                _emit_handoff_note_events(
-                    self._event_log, claim.issue.number, validation
-                )
-                if validation.valid:
-                    return RetryEvidence(
-                        phase=checkpoint.phase,
-                        has_commits=has_commits,
-                        note_revision=note_commit.revision,
-                        note_valid=True,
-                        note_details=_read_handoff_note(
-                            self._workspace.working_directory, claim.issue.number
-                        ),
-                    )
-                return RetryEvidence(
-                    phase=checkpoint.phase,
-                    has_commits=has_commits,
-                    note_revision=note_commit.revision,
-                    note_valid=False,
-                    note_reason=validation.reason,
-                )
-            return RetryEvidence(
-                phase=checkpoint.phase, has_commits=has_commits
-            )
-        return RetryEvidence(
-            phase=checkpoint.phase, has_commits=has_commits
+        if not reached_model:
+            return RetryEvidence(phase=phase, has_commits=has_commits)
+        note_commit = self._workspace.handoff_note_commit(
+            prepared, claim.issue.number, attempt_id=checkpoint.started_at
         )
-
-    def _apply_retry_advance(self, advance_to_pushing: bool, issue_number: int) -> None:
-        """Perform the one retry side effect the pure inference requests.
-
-        Shared by startup reconciliation and ``recovery retry`` so the
-        ``MODEL_RUNNING``-with-commits → ``PUSHING`` transition cannot drift
-        between the two callers. A failed transition is ignored: the
-        checkpoint already records the phase.
-        """
-
-        if not advance_to_pushing:
-            return
-        try:
-            self._attempt_state.transition(AttemptPhase.PUSHING)
-            self._event_log(
-                "attempt_phase_transitioned",
-                f"phase={AttemptPhase.PUSHING.value}",
-                level="INFO",
-                issue_number=issue_number,
+        if note_commit is None:
+            return RetryEvidence(phase=phase, has_commits=has_commits)
+        validation = _validate_handoff_note(
+            note_commit,
+            commits,
+            claim.issue.number,
+            self._workspace.working_directory,
+            prepared.base_revision,
+            note_commit_revisions=_this_attempt_note_commit_revisions(
+                self._workspace,
+                prepared,
+                claim.issue.number,
+                checkpoint.started_at,
+            ),
+        )
+        _emit_handoff_note_events(self._event_log, claim.issue.number, validation)
+        if validation.valid:
+            note = HandoffNoteEvidence(
+                revision=note_commit.revision,
+                valid=True,
+                details=_read_handoff_note(
+                    self._workspace.working_directory, claim.issue.number
+                ),
             )
-        except AttemptStateError:
-            pass
+        else:
+            note = HandoffNoteEvidence(
+                revision=note_commit.revision, valid=False, reason=validation.reason
+            )
+        return RetryEvidence(phase=phase, has_commits=has_commits, note=note)
 
     def _infer_retry_decision(
-        self, checkpoint: AttemptCheckpoint, claim: Claim, prepared: PreparedAttempt
+        self,
+        checkpoint: AttemptCheckpoint,
+        claim: Claim,
+        prepared: PreparedAttempt,
+        *,
+        at_startup: bool,
     ) -> tuple[CompletionDecision, str, str | None, bool]:
         """Infer the safe republication decision without invoking the model.
 
-        Delegates to :func:`recovery.infer_retry_decision`; performs the
-        lifecycle side effects shared by startup reconciliation and
-        ``recovery retry``: reporting an interrupted final check honestly
-        instead of blaming model execution, and advancing a
-        ``MODEL_RUNNING`` checkpoint with preserved commits to ``PUSHING``
-        when the inference requests it.
+        Startup reconciliation and ``recovery retry`` both infer through
+        :func:`recovery.infer_retry_decision`; this method gathers the
+        evidence and performs the side effects the inference requests.
+        Each caller keeps its own effects as they were:
+
+        - startup reports an interrupted final check
+          (``final_check_interrupted``) instead of blaming model execution;
+          retry does not;
+        - the ``MODEL_RUNNING``-with-commits → ``PUSHING`` advance must
+          succeed at startup, while retry ignores a failed transition.
         """
 
-        from simple_coding_agent.recovery import infer_retry_decision
-
-        evidence = self._collect_retry_evidence(checkpoint, claim, prepared)
+        evidence = self._collect_retry_evidence(
+            checkpoint, claim, prepared, at_startup=at_startup
+        )
         inference = infer_retry_decision(evidence)
+        issue_number = claim.issue.number
         if (
-            checkpoint.phase is AttemptPhase.MODEL_RUNNING
-            and inference.has_commits
+            at_startup
+            and evidence.phase is AttemptPhase.MODEL_RUNNING
+            and evidence.has_commits
             and evidence.final_check_interrupted
         ):
             # The previous process logged final_check_started but never
@@ -3918,9 +3931,21 @@ class AgentLifecycle:
                 "The final check started but never finished; the attempt process "
                 "died mid-check.",
                 level="ERROR",
-                issue_number=claim.issue.number,
+                issue_number=issue_number,
             )
-        self._apply_retry_advance(inference.advance_to_pushing, claim.issue.number)
+        if inference.advance_to_pushing:
+            try:
+                self._attempt_state.transition(AttemptPhase.PUSHING)
+            except AttemptStateError:
+                if at_startup:
+                    raise
+            else:
+                self._event_log(
+                    "attempt_phase_transitioned",
+                    f"phase={AttemptPhase.PUSHING.value}",
+                    level="INFO",
+                    issue_number=issue_number,
+                )
         return (
             inference.decision,
             inference.details,
@@ -3936,8 +3961,6 @@ class AgentLifecycle:
         Delegates to :func:`recovery.infer_release_outcome`; this method
         keeps only the workspace reads and validation-event emission.
         """
-
-        from simple_coding_agent.recovery import ReleaseEvidence, infer_release_outcome
 
         try:
             commits = self._workspace.commits_added(prepared)
@@ -4052,8 +4075,6 @@ class AgentLifecycle:
         overwrite it).
         """
 
-        from simple_coding_agent.recovery import ConflictEvidence, infer_conflict_reason
-
         try:
             fresh = self._tracker.fetch_issue(checkpoint.issue_number)
         except Exception as error:
@@ -4118,54 +4139,33 @@ class AgentLifecycle:
         the check.
         """
 
-        from simple_coding_agent.recovery import SharedRecordEvidence, infer_shared_hold
-
         seam = self._shared_record_seam()
         if seam is None:
             return None
         github, repository = seam
         find = getattr(github, "find_handoff_record", None)
+        base = SharedRecordEvidence(
+            issue_number=issue_number,
+            attempt_id=attempt_id,
+            repository=repository,
+            outcome=outcome,
+        )
         try:
             existing = find(repository, issue_number)
         except Exception as error:
             return infer_shared_hold(
-                SharedRecordEvidence(
-                    issue_number=issue_number,
-                    attempt_id=attempt_id,
-                    repository=repository,
-                    outcome=outcome,
-                    fetch_error=_exception_detail(error),
-                )
+                replace(base, fetch_error=_exception_detail(error))
             )
         if existing is None:
-            return infer_shared_hold(
-                SharedRecordEvidence(
-                    issue_number=issue_number,
-                    attempt_id=attempt_id,
-                    repository=repository,
-                    outcome=outcome,
-                    record_missing=True,
-                )
-            )
+            return infer_shared_hold(replace(base, record_missing=True))
         from simple_coding_agent.handoff_record import parse_handoff_record
 
         parsed = parse_handoff_record(getattr(existing, "body", "") or "")
         if parsed is None:
-            return infer_shared_hold(
-                SharedRecordEvidence(
-                    issue_number=issue_number,
-                    attempt_id=attempt_id,
-                    repository=repository,
-                    outcome=outcome,
-                    record_unreadable=True,
-                )
-            )
+            return infer_shared_hold(replace(base, record_unreadable=True))
         return infer_shared_hold(
-            SharedRecordEvidence(
-                issue_number=issue_number,
-                attempt_id=attempt_id,
-                repository=repository,
-                outcome=outcome,
+            replace(
+                base,
                 record_issue_number=parsed.issue_number,
                 record_repository=parsed.repository,
                 record_attempt_id=parsed.attempt_id,
@@ -4218,12 +4218,6 @@ class AgentLifecycle:
         method keeps only the evidence reads (startup hold, dirty state,
         ledger outcome, publication progress).
         """
-
-        from simple_coding_agent.recovery import (
-            dirty_tree_snapshot,
-            retained_snapshot,
-            startup_unreadable_snapshot,
-        )
 
         if checkpoint is None:
             if self._startup_hold_detail is not None:
@@ -4285,7 +4279,7 @@ class AgentLifecycle:
         keeps only the GitHub lookups.
         """
 
-        from simple_coding_agent.recovery import attempt_marker, publication_progress
+        from simple_coding_agent.recovery import attempt_marker
 
         comment_confirmed: bool | None = None
         pull_request: dict | None = None
@@ -5315,12 +5309,6 @@ class AgentLifecycle:
         never run. Never touches the tracker, publisher, or workspace
         methods. Caller holds the control lock.
         """
-
-        from simple_coding_agent.recovery import (
-            publication_progress,
-            retained_snapshot,
-            startup_unreadable_snapshot,
-        )
 
         if checkpoint is None:
             if self._startup_hold_detail is None:
@@ -7265,7 +7253,7 @@ class AgentLifecycle:
             )
             self._record_claim_lease(prepared, claim.issue.number)
             decision, details, note_commit_sha, has_commits = self._infer_retry_decision(
-                checkpoint, claim, prepared
+                checkpoint, claim, prepared, at_startup=True
             )
             publication_started_at = self._clock()
             # A verdict recorded before the restart is never recomputed (ADR
@@ -8722,22 +8710,6 @@ class AgentLifecycle:
                 payload["issue_title"] = issue_title
             archive.write_attempt(payload)
         return finished_at
-
-
-def _final_check_was_interrupted(archive: AttemptArchive | None) -> bool:
-    """Whether a previous process died after starting the final check.
-
-    Delegates to :func:`recovery.final_check_interrupted`: the runner
-    records ``final_check_started`` immediately before running the check
-    and ``final_check_finished`` right after it returns, so a marker
-    without its finish means the process never survived the check.
-    """
-
-    from simple_coding_agent.recovery import final_check_interrupted
-
-    if archive is None:
-        return False
-    return final_check_interrupted(archive.read_attempt())
 
 
 def _format_conflicted_files(files: tuple[str, ...]) -> str:

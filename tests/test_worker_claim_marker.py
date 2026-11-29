@@ -22,6 +22,7 @@ from simple_coding_agent.config import ConfigurationError, load_runtime_config
 from simple_coding_agent.github_tracker import (
     CLAIM_SETTLE_DELAY_SECONDS,
     Assignment,
+    Claim,
     ClaimLostError,
     GitHubIdentity,
     GitHubTracker,
@@ -36,7 +37,6 @@ if TYPE_CHECKING:
     from simple_coding_agent.lifecycle import AgentLifecycle
 
 from tests.fakes import FakePublisher, FakeTracker, InMemoryWorkspace
-from simple_coding_agent.recovery import ConflictEvidence, infer_conflict_reason
 
 
 def issue(number: int, **overrides: object) -> TrackerIssue:
@@ -539,40 +539,66 @@ def _lifecycle(tmp_path: Path, tracker: FakeTracker) -> AgentLifecycle:
     )
 
 
-def test_retry_conflict_names_another_workers_marker_on_the_shared_login() -> None:
-    """The conflict hold names the foreign claim marker (issue #111).
+class _RaceTracker(FakeTracker):
+    """The claim recovered, but the fresh read shows a rival claimant."""
 
-    Decision-table coverage through the public recovery interface: a shared
-    login carrying only another Worker's ``claimed-by`` marker reads as
-    another assignee and names the marker. No lifecycle construction.
-    """
+    def recover_claim(self, issue_number: int):
+        found = self.issues[issue_number]
+        return Claim(issue=found, assignment=Assignment(found.id, "agent-id"))
 
-    reason = infer_conflict_reason(
-        ConflictEvidence(
-            issue_number=24,
-            self_assigned=False,
-            holders=("agent",),
-            foreign_marker="; claimed by another worker (claimed-by:worker-b)",
-        )
+
+def _retry_detail(tmp_path: Path, fresh: TrackerIssue) -> str:
+    """Run ``recovery retry`` on a retained attempt; return the record detail."""
+
+    from simple_coding_agent.attempt_state import AttemptStateStore
+    from simple_coding_agent.control import CommandAcknowledgement, ControlStore
+    from simple_coding_agent.lifecycle import AgentLifecycle
+
+    state = AttemptStateStore(tmp_path)
+    state.start(issue_number=24, branch="agent/issue-24")
+    checkpoint = state.read()
+    assert checkpoint is not None
+    publisher = FakePublisher()
+    lifecycle = AgentLifecycle(
+        tracker=_RaceTracker(issues={24: fresh}, worker_id="worker-a"),  # type: ignore[arg-type]
+        attempt_state=state,
+        workspace=InMemoryWorkspace(tmp_path / "repo", issue_number=24),
+        profile_loader=lambda _: type("Profile", (), {"base_branch": "main"})(),
+        publisher=publisher,
+        attempt_runner=lambda received_claim, profile, prepared: None,  # type: ignore[return-value]
+        control_store=ControlStore(tmp_path),
+        sleeper=lambda seconds: None,
     )
 
-    assert reason is not None
-    assert "another assignee" in reason
-    assert "claimed-by:worker-b" in reason
+    record = lifecycle.submit_recovery_retry("req-conflict", checkpoint.started_at)
+
+    assert record.acknowledgement is CommandAcknowledgement.NOT_FULFILLED
+    assert publisher.requests == []
+    assert state.read() is not None
+    return record.detail
 
 
-def test_retry_conflict_without_a_marker_reads_as_before() -> None:
-    """A marker-less rival assignment holds without marker detail (issue #111)."""
-
-    reason = infer_conflict_reason(
-        ConflictEvidence(
-            issue_number=24, self_assigned=False, holders=("rival-worker",)
-        )
+def test_retry_conflict_names_another_workers_marker_on_the_shared_login(
+    tmp_path: Path,
+) -> None:
+    detail = _retry_detail(
+        tmp_path,
+        issue(
+            24,
+            labels=frozenset({"ready-for-agent", "claimed-by:worker-b"}),
+            assignee_logins=("agent",),
+        ),
     )
 
-    assert reason is not None
-    assert "another assignee" in reason
-    assert "claimed-by" not in reason
+    assert "another assignee" in detail
+    assert "claimed-by:worker-b" in detail
+
+
+def test_retry_conflict_without_a_marker_reads_as_before(tmp_path: Path) -> None:
+    detail = _retry_detail(tmp_path, issue(24, assignee_logins=("rival-worker",)))
+
+    assert "another assignee" in detail
+    assert "claimed-by" not in detail
 
 
 def test_lifecycle_self_check_requires_the_own_marker(tmp_path: Path) -> None:

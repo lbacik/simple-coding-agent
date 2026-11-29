@@ -33,8 +33,8 @@ from simple_coding_agent.github_tracker import (
     IssuePage,
     TrackerIssue,
 )
-from tests.fakes import FakePublisher, FakeTracker, InMemoryWorkspace
 from simple_coding_agent.recovery import ConflictEvidence, infer_conflict_reason
+from tests.fakes import FakePublisher, FakeTracker, InMemoryWorkspace
 
 
 def issue(number: int, **overrides: object) -> TrackerIssue:

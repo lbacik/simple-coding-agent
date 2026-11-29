@@ -1038,16 +1038,33 @@ def _infrastructure_decision(reason: str) -> CompletionDecision:
 
 
 @dataclass(frozen=True)
+class HandoffNoteEvidence:
+    """A committed handoff note found on the retained branch, as validated.
+
+    ``details`` is the note text read for the result comment (only needed
+    when the note is valid); ``reason`` is the validation reason (only
+    needed when it is not).
+    """
+
+    revision: str
+    valid: bool
+    reason: str = ""
+    details: str = ""
+
+
+@dataclass(frozen=True)
 class RetryEvidence:
-    """Workspace evidence for one retained-attempt retry inference."""
+    """Workspace evidence for one retained-attempt retry inference.
+
+    ``note`` is ``None`` when no handoff note commit is on the branch (or
+    the phase never looks for one); ``final_check_interrupted`` only
+    matters in ``MODEL_RUNNING``.
+    """
 
     phase: AttemptPhase
     has_commits: bool
     final_check_interrupted: bool = False
-    note_revision: str | None = None
-    note_valid: bool | None = None
-    note_reason: str | None = None
-    note_details: str | None = None
+    note: HandoffNoteEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -1070,71 +1087,78 @@ def infer_retry_decision(evidence: RetryEvidence) -> RetryInference:
     (and no interrupted final check) to ``PUSHING`` before publishing.
     """
 
+    def inferred(
+        decision: CompletionDecision,
+        *,
+        details: str | None = None,
+        note_sha: str | None = None,
+        advance_to_pushing: bool = False,
+    ) -> RetryInference:
+        return RetryInference(
+            decision=decision,
+            details=decision.reasons[0] if details is None else details,
+            note_sha=note_sha,
+            has_commits=evidence.has_commits,
+            advance_to_pushing=advance_to_pushing,
+        )
+
     if evidence.phase is AttemptPhase.MODEL_RUNNING:
-        if evidence.has_commits:
-            if evidence.final_check_interrupted:
-                decision = CompletionDecision(
+        if not evidence.has_commits:
+            return inferred(
+                _infrastructure_decision(RETRY_MODEL_INTERRUPTED_NO_COMMITS_REASON)
+            )
+        if evidence.final_check_interrupted:
+            return inferred(
+                CompletionDecision(
                     AttemptOutcome.INFRASTRUCTURE_ERROR,
                     False,
                     PublicationPath.PARTIAL,
                     (RETRY_FINAL_CHECK_INTERRUPTED_REASON,),
                 )
-                return RetryInference(
-                    decision, decision.reasons[0], None, True, False
-                )
-            decision = CompletionDecision(
+            )
+        return inferred(
+            CompletionDecision(
                 AttemptOutcome.INCOMPLETE,
                 False,
                 PublicationPath.PARTIAL,
                 (RETRY_MODEL_INTERRUPTED_WITH_COMMITS_REASON,),
-            )
-            return RetryInference(
-                decision, decision.reasons[0], None, True, True
-            )
-        decision = _infrastructure_decision(
-            RETRY_MODEL_INTERRUPTED_NO_COMMITS_REASON
+            ),
+            advance_to_pushing=True,
         )
-        return RetryInference(decision, decision.reasons[0], None, False, False)
     if evidence.phase in (AttemptPhase.PUSHING, AttemptPhase.PUBLISHING):
-        if evidence.note_revision is not None:
-            if evidence.note_valid:
-                decision = CompletionDecision(
+        note = evidence.note
+        if note is None:
+            return inferred(
+                CompletionDecision(
+                    None,
+                    True,
+                    PublicationPath.COMPLETE,
+                    (RETRY_RECOVERED_EVIDENCE_REASON,),
+                )
+            )
+        if note.valid:
+            return inferred(
+                CompletionDecision(
                     AttemptOutcome.HANDOFF,
                     False,
                     PublicationPath.PARTIAL,
                     (RETRY_RECOVERED_HANDOFF_REASON,),
-                )
-                details = evidence.note_details or decision.reasons[0]
-                return RetryInference(
-                    decision, details, evidence.note_revision,
-                    evidence.has_commits, False,
-                )
-            reason = evidence.note_reason or (
-                "Handoff was requested, but no handoff note commit"
-                " is on the branch."
+                ),
+                details=note.details,
+                note_sha=note.revision,
             )
-            decision = CompletionDecision(
+        # An invalid recovered note is ordinary incomplete work, not an
+        # infrastructure failure: the preserved commits still publish on
+        # the partial path with the validation reason attached.
+        return inferred(
+            CompletionDecision(
                 AttemptOutcome.INCOMPLETE,
                 False,
                 PublicationPath.PARTIAL,
-                (reason,),
+                (note.reason,),
             )
-            return RetryInference(
-                decision, reason, None, evidence.has_commits, False
-            )
-        decision = CompletionDecision(
-            None,
-            True,
-            PublicationPath.COMPLETE,
-            (RETRY_RECOVERED_EVIDENCE_REASON,),
         )
-        return RetryInference(
-            decision, decision.reasons[0], None, evidence.has_commits, False
-        )
-    decision = _infrastructure_decision(RETRY_BEFORE_MODEL_REASON)
-    return RetryInference(
-        decision, decision.reasons[0], None, evidence.has_commits, False
-    )
+    return inferred(_infrastructure_decision(RETRY_BEFORE_MODEL_REASON))
 
 
 def final_check_interrupted(record: Mapping[str, object] | None) -> bool:
@@ -1306,7 +1330,7 @@ def infer_shared_hold(evidence: SharedRecordEvidence) -> str | None:
     if evidence.record_missing:
         # No remote record: the migration path creates it on republication.
         return None
-    if evidence.record_unreadable:
+    if evidence.record_unreadable or evidence.record_attempt_id is None:
         return (
             "shared handoff record is unreadable; it is left untouched"
             " and the retry requires operator repair."
@@ -1319,7 +1343,6 @@ def infer_shared_hold(evidence: SharedRecordEvidence) -> str | None:
             "shared handoff record names a different issue or repository;"
             " the retry requires operator repair."
         )
-    assert evidence.record_attempt_id is not None  # missing/unreadable return above
     if attempt_id_greater(evidence.record_attempt_id, evidence.attempt_id):
         return (
             "a newer attempt already owns the shared handoff record;"
@@ -1339,7 +1362,7 @@ def infer_shared_hold(evidence: SharedRecordEvidence) -> str | None:
 
 
 def publication_progress(
-    phase: str,
+    phase: str | None,
     *,
     comment_confirmed: bool | None,
     pull_request: dict | None,
@@ -1353,13 +1376,14 @@ def publication_progress(
     }
 
 
-def startup_unreadable_snapshot(
+def _no_checkpoint_snapshot(
     *,
     workspace: str,
     workspace_dirty: bool | None,
     reason: str,
+    next_action: str,
 ) -> dict:
-    """Status ``recovery`` section when no checkpoint is readable."""
+    """Status ``recovery`` section for a hold that names no attempt."""
 
     return {
         "attempt_id": None,
@@ -1370,43 +1394,46 @@ def startup_unreadable_snapshot(
         "workspace": workspace,
         "workspace_dirty": workspace_dirty,
         "checkpoint": False,
-        "publication": {
-            "phase": None,
-            "comment_confirmed": None,
-            "pull_request": None,
-        },
+        "publication": publication_progress(
+            None, comment_confirmed=None, pull_request=None
+        ),
         "hold_reason": reason,
-        "next_action": (
+        "next_action": next_action,
+    }
+
+
+def startup_unreadable_snapshot(
+    *,
+    workspace: str,
+    workspace_dirty: bool | None,
+    reason: str,
+) -> dict:
+    """Status ``recovery`` section when no checkpoint is readable."""
+
+    return _no_checkpoint_snapshot(
+        workspace=workspace,
+        workspace_dirty=workspace_dirty,
+        reason=reason,
+        next_action=(
             "Repair or remove the unreadable state file described"
             " in the hold reason; intake resumes automatically"
             " once it reads cleanly."
         ),
-    }
+    )
 
 
 def dirty_tree_snapshot(*, workspace: str, reason: str) -> dict:
     """Status ``recovery`` section for unexplained dirty work alone."""
 
-    return {
-        "attempt_id": None,
-        "issue_number": None,
-        "phase": None,
-        "outcome": None,
-        "branch": None,
-        "workspace": workspace,
-        "workspace_dirty": True,
-        "checkpoint": False,
-        "publication": {
-            "phase": None,
-            "comment_confirmed": None,
-            "pull_request": None,
-        },
-        "hold_reason": reason,
-        "next_action": (
+    return _no_checkpoint_snapshot(
+        workspace=workspace,
+        workspace_dirty=True,
+        reason=reason,
+        next_action=(
             "Inspect the working tree and repair or remove the"
             " unexplained changes before intake can resume."
         ),
-    }
+    )
 
 
 def retained_snapshot(

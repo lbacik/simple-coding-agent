@@ -40,7 +40,6 @@ from simple_coding_agent.model_execution import (
     ModelExecutionStatus,
     SkillEvent,
 )
-from simple_coding_agent.recovery import RetryEvidence, infer_retry_decision
 from tests.fakes import FakePublisher, FakeTracker, InMemoryWorkspace
 
 
@@ -973,28 +972,61 @@ def test_a_handoff_interrupted_by_a_crash_is_not_fulfilled_and_recovery_finalize
     assert tracker.cleanup == [(ISSUE_NUMBER, "round-finished", "agent-id")]
 
 
-def test_retry_with_an_invalid_recovered_note_reports_incomplete_not_infrastructure_error() -> None:
-    """Recovery retry replays an invalid note as ordinary incomplete work.
+def _retained_note_attempt(root: Path, *, valid: bool):
+    """A lifecycle over a PUSHING attempt whose branch holds a handoff note."""
 
-    Decision-table coverage through the public recovery interface (issue
-    #111): an invalid handoff note on a PUSHING checkpoint replays as
-    ordinary incomplete work on the partial path, never as an
-    infrastructure error. No lifecycle construction.
-    """
-
-    inference = infer_retry_decision(
-        RetryEvidence(
-            phase=AttemptPhase.PUSHING,
-            has_commits=True,
-            note_revision=NOTE_REV,
-            note_valid=False,
-            note_reason="bogus_reason: the handoff note failed validation",
-        )
+    working_directory = root / "work"
+    working_directory.mkdir(parents=True)
+    workspace = seeded_workspace(working_directory, note=True, work_subject="Half-finish the parser")
+    if valid:
+        write_operator_note(working_directory, last_work_commit=work_revision(workspace))
+    else:
+        write_operator_note(working_directory, reason="bogus_reason")
+    lifecycle, _, _ = make_lifecycle(
+        root, next_claim=None, workspace=workspace, attempt_runner=lambda c, p, r: None
     )
+    attempt_state = AttemptStateStore(root)
+    attempt_state.start(issue_number=ISSUE_NUMBER, branch=f"agent/issue-{ISSUE_NUMBER}")
+    attempt_state.transition(AttemptPhase.SETUP)
+    attempt_state.transition(AttemptPhase.MODEL_RUNNING)
+    attempt_state.transition(AttemptPhase.PUSHING)
+    checkpoint = attempt_state.read()
+    assert checkpoint is not None
+    return lifecycle, checkpoint
 
-    assert inference.decision.outcome is AttemptOutcome.INCOMPLETE
-    assert inference.decision.publication_path is PublicationPath.PARTIAL
-    assert "bogus_reason" in inference.decision.reasons[0]
+
+def test_retry_with_an_invalid_recovered_note_reports_incomplete_not_infrastructure_error(
+    tmp_path: Path,
+) -> None:
+    """Recovery retry replays an invalid note as ordinary incomplete work."""
+
+    lifecycle, checkpoint = _retained_note_attempt(tmp_path, valid=False)
+
+    lifecycle.submit_recovery_retry("req-invalid-note", checkpoint.started_at)
+
+    assert len(lifecycle._publisher.requests) == 1
+    decision = lifecycle._publisher.requests[0].decision
+    assert decision.outcome is AttemptOutcome.INCOMPLETE
+    assert decision.publication_path is PublicationPath.PARTIAL
+    assert "reason" in decision.reasons[0].lower()
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_startup_and_retry_validate_a_recovered_note_alike(
+    tmp_path: Path, valid: bool
+) -> None:
+    """Both entries run the same note validation and infer the same decision."""
+
+    startup, _ = _retained_note_attempt(tmp_path / "startup", valid=valid)
+    startup.run_once()
+    retry, checkpoint = _retained_note_attempt(tmp_path / "retry", valid=valid)
+    retry.submit_recovery_retry("req-note", checkpoint.started_at)
+
+    startup_request = startup._publisher.requests[0]
+    retry_request = retry._publisher.requests[0]
+    assert retry_request.decision == startup_request.decision
+    expected = AttemptOutcome.HANDOFF if valid else AttemptOutcome.INCOMPLETE
+    assert startup_request.decision.outcome is expected
 
 
 def test_hold_ignores_a_handoff_failure_owned_by_an_earlier_attempt(

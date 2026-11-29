@@ -7,10 +7,15 @@ No lifecycle construction; the lifecycle delegates to these functions.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import pytest
+
 from simple_coding_agent.attempt_state import AttemptPhase
 from simple_coding_agent.completion import AttemptOutcome, PublicationPath
 from simple_coding_agent.recovery import (
     ConflictEvidence,
+    HandoffNoteEvidence,
     ReleaseEvidence,
     RetryEvidence,
     SharedRecordEvidence,
@@ -26,116 +31,139 @@ from simple_coding_agent.recovery import (
 )
 
 
-def test_retry_model_running_with_commits_advances_to_pushing() -> None:
-    inference = infer_retry_decision(
-        RetryEvidence(phase=AttemptPhase.MODEL_RUNNING, has_commits=True)
-    )
+MODEL_INTERRUPTED_WITH_COMMITS = "Model execution was interrupted; preserved committed work."
+MODEL_INTERRUPTED_NO_COMMITS = "Model execution was interrupted without commits."
+FINAL_CHECK_INTERRUPTED = (
+    "Final check was interrupted before completing;"
+    " committed work is preserved on the branch."
+)
+RECOVERED_EVIDENCE = "Recovered previously completed local evidence for publication."
+RECOVERED_HANDOFF = "Recovered a previously committed handoff note for publication."
+BEFORE_MODEL = "Attempt was interrupted before model execution."
 
-    assert inference.decision.outcome is AttemptOutcome.INCOMPLETE
-    assert inference.decision.publication_path is PublicationPath.PARTIAL
-    assert inference.decision.reasons == (
-        "Model execution was interrupted; preserved committed work.",
-    )
-    assert inference.details == inference.decision.reasons[0]
-    assert inference.note_sha is None
-    assert inference.has_commits is True
-    assert inference.advance_to_pushing is True
-
-
-def test_retry_model_running_with_final_check_interrupted() -> None:
-    inference = infer_retry_decision(
-        RetryEvidence(
-            phase=AttemptPhase.MODEL_RUNNING,
-            has_commits=True,
-            final_check_interrupted=True,
-        )
-    )
-
-    assert inference.decision.outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
-    assert inference.decision.publication_path is PublicationPath.PARTIAL
-    assert inference.decision.reasons == (
-        "Final check was interrupted before completing;"
-        " committed work is preserved on the branch.",
-    )
-    assert inference.advance_to_pushing is False
-    assert inference.has_commits is True
+VALID_NOTE = HandoffNoteEvidence(revision="abc123", valid=True, details="the note body")
+INVALID_NOTE = HandoffNoteEvidence(
+    revision="abc123", valid=False, reason="the validation reason"
+)
 
 
-def test_retry_model_running_without_commits() -> None:
-    inference = infer_retry_decision(
-        RetryEvidence(phase=AttemptPhase.MODEL_RUNNING, has_commits=False)
-    )
+@pytest.mark.parametrize(
+    ("evidence", "outcome", "eligible", "path", "reason", "details", "note_sha", "advance"),
+    [
+        pytest.param(
+            RetryEvidence(phase=AttemptPhase.MODEL_RUNNING, has_commits=True),
+            AttemptOutcome.INCOMPLETE, False, PublicationPath.PARTIAL,
+            MODEL_INTERRUPTED_WITH_COMMITS, MODEL_INTERRUPTED_WITH_COMMITS, None, True,
+            id="model-running-commits",
+        ),
+        pytest.param(
+            RetryEvidence(
+                phase=AttemptPhase.MODEL_RUNNING,
+                has_commits=True,
+                final_check_interrupted=True,
+            ),
+            AttemptOutcome.INFRASTRUCTURE_ERROR, False, PublicationPath.PARTIAL,
+            FINAL_CHECK_INTERRUPTED, FINAL_CHECK_INTERRUPTED, None, False,
+            id="model-running-commits-final-check-interrupted",
+        ),
+        pytest.param(
+            RetryEvidence(phase=AttemptPhase.MODEL_RUNNING, has_commits=False),
+            AttemptOutcome.INFRASTRUCTURE_ERROR, False, PublicationPath.NONE,
+            MODEL_INTERRUPTED_NO_COMMITS, MODEL_INTERRUPTED_NO_COMMITS, None, False,
+            id="model-running-no-commits",
+        ),
+        pytest.param(
+            RetryEvidence(
+                phase=AttemptPhase.MODEL_RUNNING,
+                has_commits=False,
+                final_check_interrupted=True,
+            ),
+            AttemptOutcome.INFRASTRUCTURE_ERROR, False, PublicationPath.NONE,
+            MODEL_INTERRUPTED_NO_COMMITS, MODEL_INTERRUPTED_NO_COMMITS, None, False,
+            id="model-running-no-commits-ignores-final-check",
+        ),
+        *(
+            pytest.param(
+                RetryEvidence(phase=phase, has_commits=True, note=VALID_NOTE),
+                AttemptOutcome.HANDOFF, False, PublicationPath.PARTIAL,
+                RECOVERED_HANDOFF, "the note body", "abc123", False,
+                id=f"{phase.value}-valid-note",
+            )
+            for phase in (AttemptPhase.PUSHING, AttemptPhase.PUBLISHING)
+        ),
+        *(
+            pytest.param(
+                RetryEvidence(phase=phase, has_commits=True, note=INVALID_NOTE),
+                AttemptOutcome.INCOMPLETE, False, PublicationPath.PARTIAL,
+                "the validation reason", "the validation reason", None, False,
+                id=f"{phase.value}-invalid-note",
+            )
+            for phase in (AttemptPhase.PUSHING, AttemptPhase.PUBLISHING)
+        ),
+        *(
+            pytest.param(
+                RetryEvidence(phase=phase, has_commits=has_commits),
+                None, True, PublicationPath.COMPLETE,
+                RECOVERED_EVIDENCE, RECOVERED_EVIDENCE, None, False,
+                id=f"{phase.value}-no-note-commits-{has_commits}",
+            )
+            for phase in (AttemptPhase.PUSHING, AttemptPhase.PUBLISHING)
+            for has_commits in (True, False)
+        ),
+        *(
+            pytest.param(
+                RetryEvidence(phase=phase, has_commits=has_commits),
+                AttemptOutcome.INFRASTRUCTURE_ERROR, False, PublicationPath.NONE,
+                BEFORE_MODEL, BEFORE_MODEL, None, False,
+                id=f"{phase.value}-commits-{has_commits}",
+            )
+            for phase in (AttemptPhase.CLAIMED, AttemptPhase.SETUP)
+            for has_commits in (True, False)
+        ),
+    ],
+)
+def test_retry_decision_table(
+    evidence: RetryEvidence,
+    outcome: AttemptOutcome | None,
+    eligible: bool,
+    path: PublicationPath,
+    reason: str,
+    details: str,
+    note_sha: str | None,
+    advance: bool,
+) -> None:
+    inference = infer_retry_decision(evidence)
 
-    assert inference.decision.outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
-    assert inference.decision.publication_path is PublicationPath.NONE
-    assert inference.decision.reasons == (
-        "Model execution was interrupted without commits.",
-    )
-    assert inference.advance_to_pushing is False
+    assert inference.decision.outcome is outcome
+    assert inference.decision.publication_eligible is eligible
+    assert inference.decision.publication_path is path
+    assert inference.decision.reasons == (reason,)
+    assert inference.details == details
+    assert inference.note_sha == note_sha
+    assert inference.has_commits is evidence.has_commits
+    assert inference.advance_to_pushing is advance
 
 
-def test_retry_pushing_with_valid_note_publishes_handoff() -> None:
+def test_retry_handoff_details_are_the_note_text_verbatim() -> None:
+    """An empty note body is published as is, never replaced by the reason."""
+
     inference = infer_retry_decision(
         RetryEvidence(
             phase=AttemptPhase.PUSHING,
             has_commits=True,
-            note_revision="abc123",
-            note_valid=True,
-            note_details="the note body",
+            note=HandoffNoteEvidence(revision="abc123", valid=True, details=""),
         )
     )
 
-    assert inference.decision.outcome is AttemptOutcome.HANDOFF
-    assert inference.decision.publication_path is PublicationPath.PARTIAL
-    assert inference.decision.reasons == (
-        "Recovered a previously committed handoff note for publication.",
-    )
-    assert inference.details == "the note body"
-    assert inference.note_sha == "abc123"
+    assert inference.details == ""
 
 
-def test_retry_pushing_with_invalid_note_falls_back_to_incomplete() -> None:
-    inference = infer_retry_decision(
-        RetryEvidence(
-            phase=AttemptPhase.PUBLISHING,
-            has_commits=True,
-            note_revision="abc123",
-            note_valid=False,
-            note_reason="the validation reason",
-        )
-    )
+def test_retry_inference_is_deterministic_and_leaves_evidence_untouched() -> None:
+    evidence = RetryEvidence(phase=AttemptPhase.PUSHING, has_commits=True, note=VALID_NOTE)
+    before = replace(evidence)
 
-    assert inference.decision.outcome is AttemptOutcome.INCOMPLETE
-    assert inference.decision.publication_path is PublicationPath.PARTIAL
-    assert inference.decision.reasons == ("the validation reason",)
-    assert inference.details == "the validation reason"
-    assert inference.note_sha is None
-
-
-def test_retry_pushing_without_note_recovers_completed_evidence() -> None:
-    inference = infer_retry_decision(
-        RetryEvidence(phase=AttemptPhase.PUBLISHING, has_commits=False)
-    )
-
-    assert inference.decision.outcome is None
-    assert inference.decision.publication_eligible is True
-    assert inference.decision.publication_path is PublicationPath.COMPLETE
-    assert inference.decision.reasons == (
-        "Recovered previously completed local evidence for publication.",
-    )
-
-
-def test_retry_before_model_execution() -> None:
-    for phase in (AttemptPhase.CLAIMED, AttemptPhase.SETUP):
-        inference = infer_retry_decision(
-            RetryEvidence(phase=phase, has_commits=False)
-        )
-
-        assert inference.decision.outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
-        assert inference.decision.publication_path is PublicationPath.NONE
-        assert inference.decision.reasons == (
-            "Attempt was interrupted before model execution.",
-        )
+    assert infer_retry_decision(evidence) == infer_retry_decision(evidence)
+    assert evidence == before
 
 
 def test_release_prefers_valid_handoff_note() -> None:
@@ -257,39 +285,109 @@ def test_publication_progress_shape() -> None:
     }
 
 
-def test_retained_snapshot_names_attempt_and_next_action() -> None:
-    snapshot = retained_snapshot(
-        attempt_id="attempt-1",
-        issue_number=24,
-        phase="pushing",
-        outcome=None,
-        branch="agent/issue-24",
-        workspace="/work",
-        workspace_dirty=False,
-        publication=publication_progress(
+def _retained(**overrides: object) -> dict:
+    params: dict = {
+        "attempt_id": "attempt-1",
+        "issue_number": 24,
+        "phase": "pushing",
+        "outcome": None,
+        "branch": "agent/issue-24",
+        "workspace": "/work",
+        "workspace_dirty": False,
+        "publication": publication_progress(
             "pushing", comment_confirmed=None, pull_request=None
         ),
-        hold_reason="the hold",
-        recovering=False,
-        finalized=False,
-    )
+        "hold_reason": "the hold",
+        "recovering": False,
+        "finalized": False,
+    }
+    params.update(overrides)
+    return retained_snapshot(**params)
 
+
+def test_retained_snapshot_shape_and_next_action() -> None:
+    snapshot = _retained()
+
+    assert set(snapshot) == SNAPSHOT_KEYS
+    assert snapshot["checkpoint"] is True
     assert snapshot["attempt_id"] == "attempt-1"
     assert "attempt-1" in snapshot["hold_reason"]
+    assert "the hold" in snapshot["hold_reason"]
     assert "agentctl recovery retry" in snapshot["next_action"]
     assert "agentctl recovery release" in snapshot["next_action"]
 
 
-def test_startup_and_dirty_snapshots_cover_no_checkpoint() -> None:
-    unreadable = startup_unreadable_snapshot(
-        workspace="/work", workspace_dirty=True, reason="bad state"
-    )
-    assert unreadable["checkpoint"] is False
-    assert unreadable["hold_reason"] == "bad state"
+@pytest.mark.parametrize("finalized", [False, True])
+def test_retained_snapshot_recovering_wins_over_finalized(finalized: bool) -> None:
+    snapshot = _retained(recovering=True, finalized=finalized)
 
+    assert snapshot["next_action"].startswith("Wait for startup reconciliation")
+    assert "agentctl recovery" not in snapshot["next_action"]
+
+
+def test_retained_snapshot_finalized_waits_for_checkpoint_removal() -> None:
+    snapshot = _retained(outcome="incomplete", finalized=True)
+
+    assert snapshot["outcome"] == "incomplete"
+    assert snapshot["next_action"].startswith("The attempt is finalized in the ledger")
+    assert "agentctl recovery" not in snapshot["next_action"]
+
+
+def test_unknown_publication_probe_never_reads_as_progress() -> None:
+    """An unknown probe result stays unknown and never finalizes the hold."""
+
+    unknown = publication_progress("publishing", comment_confirmed=None, pull_request=None)
+    snapshot = _retained(phase="publishing", publication=unknown)
+
+    assert snapshot["publication"] == {
+        "phase": "publishing",
+        "comment_confirmed": None,
+        "pull_request": None,
+    }
+    assert snapshot["outcome"] is None
+    assert "agentctl recovery retry" in snapshot["next_action"]
+
+
+@pytest.mark.parametrize("workspace_dirty", [True, False, None])
+def test_startup_unreadable_snapshot(workspace_dirty: bool | None) -> None:
+    unreadable = startup_unreadable_snapshot(
+        workspace="/work", workspace_dirty=workspace_dirty, reason="bad state"
+    )
+
+    assert set(unreadable) == SNAPSHOT_KEYS
+    assert unreadable["checkpoint"] is False
+    assert unreadable["attempt_id"] is None
+    assert unreadable["workspace_dirty"] is workspace_dirty
+    assert unreadable["publication"] == NO_PUBLICATION
+    assert unreadable["hold_reason"] == "bad state"
+    assert "unreadable state file" in unreadable["next_action"]
+
+
+def test_dirty_tree_snapshot() -> None:
     dirty = dirty_tree_snapshot(workspace="/work", reason="dirty")
+
+    assert set(dirty) == SNAPSHOT_KEYS
+    assert dirty["checkpoint"] is False
     assert dirty["workspace_dirty"] is True
+    assert dirty["publication"] == NO_PUBLICATION
     assert dirty["hold_reason"] == "dirty"
+    assert "unexplained changes" in dirty["next_action"]
+
+
+SNAPSHOT_KEYS = {
+    "attempt_id",
+    "issue_number",
+    "phase",
+    "outcome",
+    "branch",
+    "workspace",
+    "workspace_dirty",
+    "checkpoint",
+    "publication",
+    "hold_reason",
+    "next_action",
+}
+NO_PUBLICATION = {"phase": None, "comment_confirmed": None, "pull_request": None}
 
 
 A1 = "2026-09-20T13:00:00Z"
@@ -297,15 +395,16 @@ A2 = "2026-09-20T14:00:00Z"
 SHARED_REPO = "octo/example"
 
 
+SHARED_BASE = SharedRecordEvidence(
+    issue_number=24,
+    attempt_id=A1,
+    repository=SHARED_REPO,
+    outcome=AttemptOutcome.HANDOFF,
+)
+
+
 def _shared_evidence(**overrides: object) -> SharedRecordEvidence:
-    params: dict[str, object] = {
-        "issue_number": 24,
-        "attempt_id": A1,
-        "repository": SHARED_REPO,
-        "outcome": AttemptOutcome.HANDOFF,
-    }
-    params.update(overrides)
-    return SharedRecordEvidence(**params)  # type: ignore[arg-type]
+    return replace(SHARED_BASE, **overrides)
 
 
 def test_shared_hold_missing_record_proceeds() -> None:
@@ -320,6 +419,14 @@ def test_shared_hold_fetch_error_is_ambiguous() -> None:
 
 def test_shared_hold_unreadable_record_retains() -> None:
     hold = infer_shared_hold(_shared_evidence(record_unreadable=True))
+    assert hold is not None
+    assert "unreadable" in hold
+
+
+def test_shared_hold_record_without_attempt_id_is_unreadable() -> None:
+    hold = infer_shared_hold(
+        _shared_evidence(record_issue_number=24, record_repository=SHARED_REPO)
+    )
     assert hold is not None
     assert "unreadable" in hold
 
