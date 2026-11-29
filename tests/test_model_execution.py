@@ -317,6 +317,42 @@ def test_model_stream_idle_timeout_is_configurable(tmp_path: Path) -> None:
     assert captured[0].options.env["CLAUDE_STREAM_IDLE_TIMEOUT_MS"] == "120000"
 
 
+def test_context_window_override_is_absent_by_default(tmp_path: Path) -> None:
+    captured: list[FakeClient] = []
+
+    def client_factory(options: object) -> FakeClient:
+        client = FakeClient(options, [result()])
+        captured.append(client)
+        return client
+
+    asyncio.run(
+        ModelExecutor(
+            runtime_config(tmp_path),
+            client_factory=client_factory,
+        ).execute(issue_body="Fix it.", working_directory=tmp_path)
+    )
+
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in captured[0].options.env
+
+
+def test_context_window_override_is_forwarded_to_cli_env(tmp_path: Path) -> None:
+    captured: list[FakeClient] = []
+
+    def client_factory(options: object) -> FakeClient:
+        client = FakeClient(options, [result()])
+        captured.append(client)
+        return client
+
+    asyncio.run(
+        ModelExecutor(
+            replace(runtime_config(tmp_path), claude_code_max_context_tokens=1048576),
+            client_factory=client_factory,
+        ).execute(issue_body="Fix it.", working_directory=tmp_path)
+    )
+
+    assert captured[0].options.env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "1048576"
+
+
 def test_enables_project_settings_only_when_the_operator_explicitly_trusts_them(
     tmp_path: Path,
 ) -> None:
@@ -2203,6 +2239,80 @@ def test_measured_usage_from_deltas_sums_once_per_response(tmp_path: Path) -> No
     assert "budget_tokens=4600" in terminal_detail
     assert "main_context_tokens=3400" in terminal_detail
     assert "turns=2" in terminal_detail
+
+
+def test_late_usage_after_tool_result_does_not_degrade_and_reports_measured(tmp_path: Path) -> None:
+    """Regression test for #233: Meta streams the tool result before usage.
+
+    A main response whose ``message_delta`` usage arrives after the tool
+    result that settles it must not raise ``token_estimate_degraded``, and
+    its deferred ``limits_checked`` entry must report measured usage.
+    """
+
+    events: list[tuple[str, str, str]] = []
+
+    def client_factory(options: object) -> FakeClient:
+        return FakeClient(
+            options,
+            [
+                stream_event(
+                    {"type": "message_start", "message": {"id": "r1"}}, uuid="e-start-1"
+                ),
+                AssistantMessage(
+                    content=[TextBlock(text="hello")],
+                    model="muse-spark-1.3-contributor",
+                    message_id="r1",
+                    usage=None,
+                ),
+                # The tool result arrives before r1's usage on this backend,
+                # settling r1 without usage; the entry must wait for usage.
+                UserMessage(content="tool output"),
+                stream_event(
+                    {"type": "message_delta", "usage": {"input_tokens": 1000, "output_tokens": 200}},
+                    uuid="e-delta-1",
+                ),
+                stream_event(
+                    {"type": "message_start", "message": {"id": "r2"}}, uuid="e-start-2"
+                ),
+                AssistantMessage(
+                    content=[TextBlock(text="world")],
+                    model="muse-spark-1.3-contributor",
+                    message_id="r2",
+                    usage=None,
+                ),
+                UserMessage(content="second tool output"),
+                stream_event(
+                    {"type": "message_delta", "usage": {"input_tokens": 3000, "output_tokens": 400}},
+                    uuid="e-delta-2",
+                ),
+                result(),
+            ],
+        )
+
+    executor = ModelExecutor(
+        runtime_config(tmp_path),
+        client_factory=client_factory,
+        event_log=lambda event, detail="", level="INFO", issue_number=None: events.append(
+            (event, detail, level)
+        ),
+    )
+    execution = asyncio.run(executor.execute(issue_body="Fix it.", working_directory=tmp_path))
+
+    assert execution.status is ModelExecutionStatus.SUCCEEDED
+    assert executor._ledger.measured_tokens == 4600
+    assert executor._ledger.estimated_tokens == 0
+    assert not [name for name, _, _ in events if name == "token_estimate_degraded"]
+
+    limits_events = [
+        detail for name, detail, _ in events if name == "limits_checked" and detail.startswith("thread=")
+    ]
+    assert len(limits_events) == 2
+    assert "measured_tokens=1200" in limits_events[0]
+    assert "estimated_tokens=0" in limits_events[0]
+    assert "budget_tokens=1200" in limits_events[0]
+    assert "measured_tokens=4600" in limits_events[1]
+    assert "estimated_tokens=0" in limits_events[1]
+    assert "budget_tokens=4600" in limits_events[1]
 
 
 def test_subagent_responses_count_on_their_own_thread(tmp_path: Path) -> None:
@@ -4482,3 +4592,145 @@ def test_result_after_operator_note_commit_is_final_with_pending_background(
     assert terminal is not None
     assert not [name for name, _ in events if name == "background_result_deferred"]
     assert getattr(client, "stopped_tasks", []) == ["A"]
+
+
+def _usage_result(*, is_error: bool = False, stop_reason: str | None = "end_turn", input_tokens: int) -> object:
+    return SimpleNamespace(
+        is_error=is_error,
+        stop_reason=stop_reason,
+        model_usage={"muse-spark-1.3-contributor": {"input_tokens": input_tokens}},
+    )
+
+
+def test_limit_followup_without_handoff_reconciles_against_followup_terminal(
+    tmp_path: Path,
+) -> None:
+    """The follow-up's cumulative model_usage must win even without a handoff (#234)."""
+
+    def client_factory(options: object) -> FakeClient:
+        return FakeClient(
+            options,
+            [_usage_result(stop_reason="max_turns_exceeded", input_tokens=12)],
+            followup_messages=[_usage_result(stop_reason="end_turn", input_tokens=999)],
+        )
+
+    executor = ModelExecutor(runtime_config(tmp_path), client_factory=client_factory)
+    execution = asyncio.run(executor.execute(issue_body="Fix it.", working_directory=tmp_path))
+
+    assert execution.status is ModelExecutionStatus.MODEL_LIMIT_REACHED
+    assert execution.model_usage == {"muse-spark-1.3-contributor": {"input_tokens": 999}}
+    assert execution.token_budget is not None
+    assert execution.token_budget["actual_tokens"] == 999
+
+
+def test_timeout_followup_without_handoff_reconciles_against_followup_terminal(
+    tmp_path: Path,
+) -> None:
+    """A timed-out attempt whose follow-up ends without a handoff still reconciles (#234)."""
+
+    class HangingClient(FakeClient):
+        async def receive_response(self):
+            if self.queried_prompts:
+                for message in self._followup_messages:
+                    yield message
+                return
+            while not self.interrupted:
+                await asyncio.sleep(0)
+            return
+
+    def client_factory(options: object) -> FakeClient:
+        return HangingClient(
+            options,
+            [],
+            followup_messages=[_usage_result(stop_reason="end_turn", input_tokens=777)],
+        )
+
+    config = replace(runtime_config(tmp_path), model_timeout=0)
+    executor = ModelExecutor(config, client_factory=client_factory)
+    execution = asyncio.run(executor.execute(issue_body="Fix it.", working_directory=tmp_path))
+
+    assert execution.status is ModelExecutionStatus.INFRASTRUCTURE_ERROR
+    assert execution.model_usage == {"muse-spark-1.3-contributor": {"input_tokens": 777}}
+    assert execution.token_budget is not None
+    assert execution.token_budget["actual_tokens"] == 777
+
+
+def test_soft_threshold_followup_without_handoff_reconciles_against_followup_terminal(
+    tmp_path: Path,
+) -> None:
+    """Token soft-threshold follow-ups without a handoff use the follow-up usage (#234)."""
+
+    def client_factory(options: object) -> FakeClient:
+        return FakeClient(
+            options,
+            [*soft_crossing_messages(), _usage_result(input_tokens=12)],
+            followup_messages=[_usage_result(stop_reason="end_turn", input_tokens=950_000)],
+        )
+
+    executor = ModelExecutor(
+        replace(runtime_config(tmp_path), max_budget_tokens=1_000_000), client_factory=client_factory
+    )
+    execution = asyncio.run(executor.execute(issue_body="Fix it.", working_directory=tmp_path))
+
+    assert execution.status is ModelExecutionStatus.MODEL_LIMIT_REACHED
+    assert execution.model_usage == {"muse-spark-1.3-contributor": {"input_tokens": 950_000}}
+    assert execution.token_budget is not None
+    assert execution.token_budget["actual_tokens"] == 950_000
+
+
+def test_followup_without_terminal_excludes_followup_estimates_from_error_ratio(
+    tmp_path: Path,
+) -> None:
+    """A follow-up that produces no terminal leaves its estimates interrupted (#234)."""
+
+    followup_assistant = AssistantMessage(
+        content=[TextBlock(text="hello followup work " * 20)],
+        model="muse-spark-1.3-contributor",
+    )
+
+    def client_factory(options: object) -> FakeClient:
+        return FakeClient(
+            options,
+            [_usage_result(stop_reason="max_turns_exceeded", input_tokens=12)],
+            followup_messages=[followup_assistant],
+        )
+
+    executor = ModelExecutor(runtime_config(tmp_path), client_factory=client_factory)
+    execution = asyncio.run(executor.execute(issue_body="Fix it.", working_directory=tmp_path))
+
+    assert execution.status is ModelExecutionStatus.MODEL_LIMIT_REACHED
+    assert execution.model_usage == {"muse-spark-1.3-contributor": {"input_tokens": 12}}
+    assert execution.token_budget is not None
+    assert execution.token_budget["interrupted"]["estimated_tokens"] > 0
+    # The follow-up estimate is excluded from the unreported bucket, like #154.
+    assert execution.token_budget["unreported"]["estimated_tokens"] == 0
+
+
+def test_hard_ceiling_in_followup_reconciles_against_followup_terminal(
+    tmp_path: Path,
+) -> None:
+    """A hard ceiling latched inside the follow-up reconciles against its terminal (#234)."""
+
+    big = AssistantMessage(
+        content=[],
+        model="muse-spark-1.3-contributor",
+        message_id="r-big",
+        usage={"input_tokens": 1_100_000},
+    )
+
+    def client_factory(options: object) -> FakeClient:
+        return FakeClient(
+            options,
+            [_usage_result(stop_reason="max_turns_exceeded", input_tokens=12)],
+            followup_messages=[big, _usage_result(stop_reason="end_turn", input_tokens=1_200_000)],
+        )
+
+    config = replace(runtime_config(tmp_path), max_budget_tokens=1_000_000)
+    executor = ModelExecutor(config, client_factory=client_factory)
+    execution = asyncio.run(executor.execute(issue_body="Fix it.", working_directory=tmp_path))
+
+    assert execution.status is ModelExecutionStatus.MODEL_LIMIT_REACHED
+    assert execution.token_hard_ceiling_reached is True
+    assert execution.model_usage == {"muse-spark-1.3-contributor": {"input_tokens": 1_200_000}}
+    assert execution.token_budget is not None
+    assert execution.token_budget["actual_tokens"] == 1_200_000

@@ -362,6 +362,23 @@ def test_recovered_block_must_name_the_expected_work_commit(tmp_path: Path) -> N
     assert _recovered_note_names_expected_work(stale, expected, tmp_path) is False
 
 
+def test_recovered_block_with_trailing_annotation_names_expected_work(
+    tmp_path: Path,
+) -> None:
+    expected = "commit-0007"
+    annotated = _note_body(
+        started_at="x", last_work_commit=f"{expected} (sealed)"
+    )
+    assert _recovered_note_names_expected_work(annotated, expected, tmp_path) is True
+    annotated_prefix = _note_body(
+        started_at="x", last_work_commit=f"{expected[:9]} (extra text)"
+    )
+    assert (
+        _recovered_note_names_expected_work(annotated_prefix, expected, tmp_path)
+        is True
+    )
+
+
 # ---------------------------------------------------------------------------
 # End to end: the attempt ends as a handoff with a committed note
 # ---------------------------------------------------------------------------

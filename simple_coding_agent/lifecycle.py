@@ -59,6 +59,7 @@ from simple_coding_agent.completion import (
     _select_failed_command,
     deferred_baseline_failed_reason,
     final_check_dirty_reason,
+    parse_review_findings,
 )
 from simple_coding_agent.config import RepositoryProfile
 from simple_coding_agent.finalization import AttemptCompletionStore, CompletionStoreError
@@ -149,6 +150,7 @@ from simple_coding_agent.conflict_attempt import (
     success_details as _conflict_success_details,
 )
 from simple_coding_agent.github_tracker import (
+    FIX_BASELINE,
     MERGE_CONFLICT,
     ROUND_FINISHED,
     Claim,
@@ -540,6 +542,8 @@ class ModelAttemptRunner:
         )
         initial_commits = self._workspace.commits_added(prepared)
         continuation = bool(initial_commits)
+        tolerates_red_baseline = _tolerates_red_baseline(claim.issue, profile)
+        fresh_baseline_tolerated = bool(tolerates_red_baseline and not continuation)
         # A retained branch rebased onto its base can be left with conflict
         # markers for the model to resolve. Setup commands parse every source
         # file, so they must never run against that half-rebased tree; they
@@ -566,7 +570,12 @@ class ModelAttemptRunner:
             )
         else:
             early = self._run_preparation(
-                claim, profile, archive, continuation=continuation, deferred=False
+                claim,
+                profile,
+                archive,
+                continuation=continuation,
+                tolerate_red_baseline=tolerates_red_baseline,
+                deferred=False,
             )
             if isinstance(early, AttemptEvidence):
                 # Setup (or the mandatory baseline) failed before model
@@ -589,18 +598,38 @@ class ModelAttemptRunner:
         # point is carried over from a resumed attempt, not produced by this
         # run. `commits_added` is read again after the model runs to count
         # what this run itself added.
-        # A tolerated red baseline on a continuation is the model's to fix
-        # (it almost always comes from the earlier attempt's own commits), so
-        # the failure rides along in the starting prompt. A red first-attempt
-        # baseline never reaches here: preparation returns early above.
+        # A tolerated red baseline (a continuation, or a fresh fix-baseline
+        # attempt) is the model's to fix, so the failure rides along in the
+        # starting prompt. Any other red first-attempt baseline never reaches
+        # here: preparation returns early above.
+        baseline_tolerated = bool(continuation or tolerates_red_baseline)
         failed_baseline = None
         if (
             preparation is not None
-            and continuation
+            and baseline_tolerated
             and preparation.baseline is not None
             and not preparation.baseline.succeeded
         ):
             failed_baseline = preparation.baseline
+        if failed_baseline is not None and fresh_baseline_tolerated:
+            sources = _red_baseline_tolerance_sources(claim.issue, profile)
+            detail = _command_failure_detail(failed_baseline)
+            source_text = f" ({', '.join(sources)})" if sources else ""
+            self._event_log(
+                "red_baseline_tolerated",
+                f"Fresh attempt starts on a red baseline{source_text}: {detail}",
+                level="WARNING",
+                issue_number=claim.issue.number,
+            )
+            if archive is not None:
+                archive.write_attempt(
+                    {
+                        "red_baseline_tolerated": {
+                            "reason": f"Fresh attempt starts on a red baseline{source_text}: {detail}",
+                            "sources": list(sources),
+                        }
+                    }
+                )
         prompt_body = _build_starting_prompt(
             claim.issue.body,
             self._prompt_comments(claim.issue),
@@ -610,6 +639,7 @@ class ModelAttemptRunner:
             redactions=self._prompt_redactions,
             setup_deferred=setup_deferred,
             baseline=failed_baseline,
+            fresh_baseline_tolerated=fresh_baseline_tolerated,
         )
         self._event_log(
             "model_dispatch_starting",
@@ -935,7 +965,7 @@ class ModelAttemptRunner:
             for event in execution.skill_events
         )
         review_cycles = max(0, review_count - 1)
-        review = ReviewEvidence((), review_cycles)
+        review = _collect_review_evidence(execution, review_count, review_cycles)
         final_check = None
         if execution.status is ModelExecutionStatus.SUCCEEDED and commits and deferred_baseline is None:
             try:
@@ -1020,20 +1050,37 @@ class ModelAttemptRunner:
                 commits = self._workspace.commits_added(prepared)
                 commit_count = len(commits)
         try:
-            decision = self._evaluator.evaluate(
-                setup=preparation.setup,
-                baseline=preparation.baseline,
-                model_status=execution.status,
-                commit_count=commit_count,
-                acceptance_criteria_satisfied=(
-                    review_count > 0 and self._acceptance_criteria_satisfied(claim)
-                ),
-                review=review,
-                final_check=final_check,
-                continuation=continuation,
-                final_check_dirty_paths=final_check_dirty_paths,
-                deferred_baseline_failed=deferred_baseline is not None,
-            )
+            try:
+                decision = self._evaluator.evaluate(
+                    setup=preparation.setup,
+                    baseline=preparation.baseline,
+                    model_status=execution.status,
+                    commit_count=commit_count,
+                    acceptance_criteria_satisfied=(
+                        review_count > 0 and self._acceptance_criteria_satisfied(claim)
+                    ),
+                    review=review,
+                    final_check=final_check,
+                    continuation=continuation,
+                    final_check_dirty_paths=final_check_dirty_paths,
+                    deferred_baseline_failed=deferred_baseline is not None,
+                    tolerate_red_baseline=tolerates_red_baseline,
+                )
+            except TypeError:
+                decision = self._evaluator.evaluate(
+                    setup=preparation.setup,
+                    baseline=preparation.baseline,
+                    model_status=execution.status,
+                    commit_count=commit_count,
+                    acceptance_criteria_satisfied=(
+                        review_count > 0 and self._acceptance_criteria_satisfied(claim)
+                    ),
+                    review=review,
+                    final_check=final_check,
+                    continuation=bool(continuation or tolerates_red_baseline),
+                    final_check_dirty_paths=final_check_dirty_paths,
+                    deferred_baseline_failed=deferred_baseline is not None,
+                )
         except TypeError:
             decision = self._evaluator.evaluate(
                 setup=preparation.setup,
@@ -1482,6 +1529,7 @@ class ModelAttemptRunner:
         *,
         continuation: bool,
         deferred: bool,
+        tolerate_red_baseline: bool = False,
     ) -> PreparationEvidence | AttemptEvidence:
         """Run setup and the baseline check once; return early evidence on failure."""
 
@@ -1489,12 +1537,21 @@ class ModelAttemptRunner:
         self._event_log(
             "setup_started", deferral.strip(), level="INFO", issue_number=claim.issue.number
         )
+        baseline_tolerated = bool(continuation or tolerate_red_baseline)
         try:
-            preparation = self._verifier.prepare(
-                profile,
-                self._workspace.working_directory,
-                continuation=continuation,
-            )
+            try:
+                preparation = self._verifier.prepare(
+                    profile,
+                    self._workspace.working_directory,
+                    continuation=continuation,
+                    tolerate_red_baseline=tolerate_red_baseline,
+                )
+            except TypeError:
+                preparation = self._verifier.prepare(
+                    profile,
+                    self._workspace.working_directory,
+                    continuation=baseline_tolerated,
+                )
         except TypeError:
             preparation = self._verifier.prepare(
                 profile,
@@ -1516,7 +1573,7 @@ class ModelAttemptRunner:
                 self._event_log(
                     "baseline_check_failed",
                     _command_failure_detail(preparation.baseline),
-                    level="WARNING" if continuation else "ERROR",
+                    level="WARNING" if baseline_tolerated else "ERROR",
                     issue_number=claim.issue.number,
                 )
             else:
@@ -1526,19 +1583,32 @@ class ModelAttemptRunner:
         if (
             not preparation.setup.succeeded
             or preparation.baseline is None
-            or (not preparation.baseline.succeeded and not continuation)
+            or (not preparation.baseline.succeeded and not baseline_tolerated)
         ):
             try:
-                decision = self._evaluator.evaluate(
-                    setup=preparation.setup,
-                    baseline=preparation.baseline,
-                    model_status=None,
-                    commit_count=0,
-                    acceptance_criteria_satisfied=False,
-                    review=ReviewEvidence((), 0),
-                    final_check=None,
-                    continuation=continuation,
-                )
+                try:
+                    decision = self._evaluator.evaluate(
+                        setup=preparation.setup,
+                        baseline=preparation.baseline,
+                        model_status=None,
+                        commit_count=0,
+                        acceptance_criteria_satisfied=False,
+                        review=ReviewEvidence((), 0),
+                        final_check=None,
+                        continuation=continuation,
+                        tolerate_red_baseline=tolerate_red_baseline,
+                    )
+                except TypeError:
+                    decision = self._evaluator.evaluate(
+                        setup=preparation.setup,
+                        baseline=preparation.baseline,
+                        model_status=None,
+                        commit_count=0,
+                        acceptance_criteria_satisfied=False,
+                        review=ReviewEvidence((), 0),
+                        final_check=None,
+                        continuation=baseline_tolerated,
+                    )
             except TypeError:
                 decision = self._evaluator.evaluate(
                     setup=preparation.setup,
@@ -1851,6 +1921,70 @@ class AgentLifecycle:
             pass
         return record
 
+    def _load_existing_for_replay(
+        self, store: Any, request_id: str
+    ) -> Any:
+        """Return the stored record for one request ID without side effects.
+
+        Centralizes the idempotent-replay lookup the store already enforces:
+        callers check the result to skip live work (GitHub fetch, counter
+        reset, recovery execution) on a retry, then delegate to the store's
+        ``submit_*`` which enforces the identical-payload rule once. Read
+        failures surface as :class:`ControlStoreError`; anything else is
+        never re-applied.
+        """
+
+        from simple_coding_agent.control import ControlStoreError
+
+        try:
+            return store.get_command(request_id)
+        except ControlStoreError:
+            raise
+        except Exception as error:
+            raise ControlStoreError("Control command could not be read") from error
+
+    def submit_registered_command(
+        self, op: str, request_id: str, payload: dict | None = None
+    ) -> CommandRecord:
+        """Submit one registered command through its live handler.
+
+        Generic entry for the command registry: every registered ``op``
+        routes to its ``submit_*`` handler which owns the live-state checks
+        (attempt liveness, recovery holds, eligibility, counters). Pure
+        store commands (``needs_lifecycle is False`` in the registry) bypass
+        the lifecycle in the server and never reach this method; today every
+        command needs live state, so this method covers all eight.
+        """
+
+        from simple_coding_agent.control_registry import get_spec
+
+        spec = get_spec(op)
+        if spec is None:
+            raise KeyError(f"Unknown operation: {op!r}.")
+        payload = payload or {}
+        if op == "stop":
+            return self.submit_stop(request_id)
+        if op == "stop_after":
+            return self.submit_stop_after(request_id, payload.get("after"))
+        if op == "resume":
+            reject_open = bool(payload.get("reject_open_intake", False))
+            if reject_open:
+                return self.submit_resume(request_id, reject_open_intake=True)
+            return self.submit_resume(request_id)
+        if op == "handoff":
+            return self.submit_handoff(request_id)
+        if op == "next_issue":
+            return self.submit_next_issue(request_id, payload.get("issue"))
+        if op == "recovery_retry":
+            return self.submit_recovery_retry(request_id, payload.get("attempt_id"))
+        if op == "recovery_release":
+            return self.submit_recovery_release(
+                request_id, payload.get("attempt_id"), payload.get("saved_at")
+            )
+        if op == "errors_reset":
+            return self.submit_errors_reset(request_id)
+        raise KeyError(f"Unknown operation: {op!r}.")  # pragma: no cover
+
     @property
     def active_issue_number(self) -> int | None:
         """The issue owned by the in-flight attempt, for interruption reporting."""
@@ -2155,12 +2289,7 @@ class AgentLifecycle:
             store = self._control_store
             if not isinstance(request_id, str) or not request_id.strip():
                 return store.submit_next_issue(request_id, issue)
-            try:
-                existing = store.get_command(request_id)
-            except ControlStoreError:
-                raise
-            except Exception as error:
-                raise ControlStoreError("Control command could not be read") from error
+            existing = self._load_existing_for_replay(store, request_id)
             if existing is not None:
                 # Idempotent retry: let the store enforce the
                 # identical-payload rule without touching GitHub, so an
@@ -2256,12 +2385,7 @@ class AgentLifecycle:
         _check_recovery_request_id(request_id)
         with self._control_lock:
             store = self._control_store
-            try:
-                existing = store.get_command(request_id)
-            except ControlStoreError:
-                raise
-            except Exception as error:
-                raise ControlStoreError("Control command could not be read") from error
+            existing = self._load_existing_for_replay(store, request_id)
             if existing is not None:
                 # Idempotent retry: the store enforces the identical-payload
                 # rule; a terminal record is returned without re-executing.
@@ -2348,12 +2472,7 @@ class AgentLifecycle:
         _check_recovery_request_id(request_id)
         with self._control_lock:
             store = self._control_store
-            try:
-                existing = store.get_command(request_id)
-            except ControlStoreError:
-                raise
-            except Exception as error:
-                raise ControlStoreError("Control command could not be read") from error
+            existing = self._load_existing_for_replay(store, request_id)
             if existing is not None:
                 record = store.submit_recovery_release(
                     request_id, parsed_attempt, parsed_saved
@@ -4662,12 +4781,7 @@ class AgentLifecycle:
             raise ControlStoreError("Operator control is not configured")
         with self._control_lock:
             store = self._control_store
-            try:
-                existing = store.get_command(request_id)
-            except ControlStoreError:
-                raise
-            except Exception as error:
-                raise ControlStoreError("Control command could not be read") from error
+            existing = self._load_existing_for_replay(store, request_id)
             if existing is not None:
                 return self._record_command_commit(store.submit_errors_reset(request_id))
             previous_count = self._consecutive_error_count_or_none()
@@ -8752,20 +8866,43 @@ def _published_pull_request_value(published: object) -> dict | None:
     return {"number": number, "url": url}
 
 
+def _collect_review_evidence(
+    execution: object, review_count: int, review_cycles: int
+) -> ReviewEvidence:
+    """Build review evidence from the collected ``review-findings`` block.
+
+    Findings come from the main thread's final aggregation (its last
+    assistant text) in the fenced ``review-findings`` format the starting
+    prompt requires. The skill invocation count still gates collection: with
+    no ``code-review`` invocation nothing ran, and with an invocation but no
+    parseable block nothing was collected. An explicit ``none`` block is a
+    collected all-clear.
+    """
+
+    if review_count <= 0:
+        return ReviewEvidence((), review_cycles)
+    parsed = parse_review_findings(getattr(execution, "last_assistant_text", None))
+    if parsed is None:
+        return ReviewEvidence((), review_cycles)
+    return ReviewEvidence(parsed, review_cycles, True)
+
+
 def _review_findings_text(review: ReviewEvidence, review_count: int) -> str:
     """Render the published "Review findings" line without claiming uncollected work.
 
-    Findings are never parsed out of the ``code-review`` skill output (tracked
-    separately), so an empty tuple must not read as ``all clear``: when the
-    skill was invoked its findings were not collected, and when it was never
-    invoked no review ran.
+    A collected ``review-findings`` block decides the line: its summaries, or
+    ``none`` for an explicit all-clear. An empty tuple without a collected
+    block must not read as ``all clear``: when the skill was invoked its
+    findings were not collected, and when it was never invoked no review ran.
     """
 
     if review.findings:
         return "; ".join(finding.summary for finding in review.findings)
-    if review_count > 0:
-        return "not collected"
-    return "not run"
+    if review_count <= 0:
+        return "not run"
+    if getattr(review, "collected", False):
+        return "none"
+    return "not collected"
 
 
 def _execute_model(
@@ -9032,6 +9169,14 @@ def _gate_section(
             "an attempt with commits but no `code-review` invocation in this run "
             "is classified as incomplete, even when the checks pass and the "
             "change is small (for example formatting).",
+            "After the review, report its final findings in your last message as "
+            "a fenced `review-findings` block, one finding per line as "
+            "`- <severity>: <summary>` with severity `must-fix` for issues "
+            "that must block completion and `suggestion` for advisory notes "
+            "(for example: `- must-fix: data race in the token ledger`). "
+            "When the review found nothing, write a block containing only "
+            "`none`. Only this block is collected as review evidence; "
+            "findings written anywhere else are not collected.",
         ]
     if profile.env:
         names = ", ".join(profile.env.keys())
@@ -9063,6 +9208,7 @@ def _build_starting_prompt(
     redactions: Sequence[str] = (),
     setup_deferred: bool = False,
     baseline: object | None = None,
+    fresh_baseline_tolerated: bool = False,
 ) -> str:
     """Compose the model's starting context from the issue body and trusted comments.
 
@@ -9073,8 +9219,9 @@ def _build_starting_prompt(
     already reachable on the resumed branch. A setup-deferred attempt adds
     the rebase-conflict resolution instruction.
 
-    A failed pre-model ``baseline`` (only possible on a tolerated continuation
-    baseline; a red first-attempt baseline stops before dispatch) adds the
+    A failed pre-model ``baseline`` (possible on a tolerated continuation
+    baseline or on a fresh fix-the-baseline attempt; any other red
+    first-attempt baseline stops before dispatch) adds the
     failure section so the model knows the branch is red and what to fix. A
     passing or absent baseline leaves the prompt byte-for-byte unchanged.
 
@@ -9103,9 +9250,40 @@ def _build_starting_prompt(
             "then continue the implementation."
         )
     if baseline is not None and not getattr(baseline, "succeeded", True):
-        parts.append(_build_baseline_failure_section(baseline))
+        parts.append(
+            _build_baseline_failure_section(
+                baseline, fresh_tolerated=fresh_baseline_tolerated and not continuation
+            )
+        )
     parts.append(_gate_section(profile, redactions))
     return "\n\n".join(parts)
+
+
+def _tolerates_red_baseline(issue: TrackerIssue, profile: object) -> bool:
+    """Whether a fresh attempt on this issue may start on a red baseline.
+
+    Either the ``fix-baseline`` label (the issue's whole purpose is to turn
+    the base branch green again) or the repository profile's
+    ``baseline: tolerate`` setting opts in. A continuation already tolerates
+    a red baseline, so this only matters for fresh attempts.
+    """
+
+    labels = getattr(issue, "labels", frozenset()) or frozenset()
+    if FIX_BASELINE in labels:
+        return True
+    return bool(getattr(profile, "tolerate_red_baseline", False))
+
+
+def _red_baseline_tolerance_sources(issue: TrackerIssue, profile: object) -> tuple[str, ...]:
+    """Human-readable sources that opted this attempt into red-baseline tolerance."""
+
+    sources: list[str] = []
+    labels = getattr(issue, "labels", frozenset()) or frozenset()
+    if FIX_BASELINE in labels:
+        sources.append(f"label:{FIX_BASELINE}")
+    if bool(getattr(profile, "tolerate_red_baseline", False)):
+        sources.append("profile:baseline=tolerate")
+    return tuple(sources)
 
 
 #: Result comments carrying this branch line never published a branch, so they
@@ -9283,6 +9461,19 @@ def _extract_recovered_handoff_note(
     return None
 
 
+def _last_work_commit_token(value: str) -> str:
+    """First whitespace-delimited token of a ``last_work_commit`` field value.
+
+    The runtime pre-fills the expected revision, but models sometimes append
+    trailing free text after it (for example ``"<sha> (sealed; ...)"``).
+    Only the leading token names the commit; the annotation carries no
+    signal for the prefix, hex, resolvability, or typo-distance checks.
+    """
+
+    parts = value.split()
+    return parts[0] if parts else ""
+
+
 def _recovered_note_names_expected_work(
     block: str, expected_revision: str, working_directory: Path
 ) -> bool:
@@ -9296,7 +9487,9 @@ def _recovered_note_names_expected_work(
     validate.
     """
 
-    last_work_commit = _parse_handoff_note_fields(block).get("last_work_commit", "")
+    last_work_commit = _last_work_commit_token(
+        _parse_handoff_note_fields(block).get("last_work_commit", "")
+    )
     if expected_revision.startswith(last_work_commit) and len(last_work_commit) >= 7:
         return True
     return (
@@ -9941,7 +10134,7 @@ def _validate_handoff_note(
             "Handoff note is missing a valid `reason` field.",
             started_at_warning,
         )
-    last_work_commit = fields.get("last_work_commit", "")
+    last_work_commit = _last_work_commit_token(fields.get("last_work_commit", ""))
     # The note describes the work preserved beneath it: the attempt commit
     # directly under the note in newest-first order, or the base revision
     # when the note is the oldest attempt commit. When the model committed
