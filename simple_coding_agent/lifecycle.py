@@ -9603,6 +9603,19 @@ def _extract_recovered_handoff_note(
     return None
 
 
+def _last_work_commit_token(value: str) -> str:
+    """First whitespace-delimited token of a ``last_work_commit`` field value.
+
+    The runtime pre-fills the expected revision, but models sometimes append
+    trailing free text after it (for example ``"<sha> (sealed; ...)"``).
+    Only the leading token names the commit; the annotation carries no
+    signal for the prefix, hex, resolvability, or typo-distance checks.
+    """
+
+    parts = value.split()
+    return parts[0] if parts else ""
+
+
 def _recovered_note_names_expected_work(
     block: str, expected_revision: str, working_directory: Path
 ) -> bool:
@@ -9616,7 +9629,9 @@ def _recovered_note_names_expected_work(
     validate.
     """
 
-    last_work_commit = _parse_handoff_note_fields(block).get("last_work_commit", "")
+    last_work_commit = _last_work_commit_token(
+        _parse_handoff_note_fields(block).get("last_work_commit", "")
+    )
     if expected_revision.startswith(last_work_commit) and len(last_work_commit) >= 7:
         return True
     return (
@@ -10261,7 +10276,7 @@ def _validate_handoff_note(
             "Handoff note is missing a valid `reason` field.",
             started_at_warning,
         )
-    last_work_commit = fields.get("last_work_commit", "")
+    last_work_commit = _last_work_commit_token(fields.get("last_work_commit", ""))
     # The note describes the work preserved beneath it: the attempt commit
     # directly under the note in newest-first order, or the base revision
     # when the note is the oldest attempt commit. When the model committed

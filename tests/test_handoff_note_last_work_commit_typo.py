@@ -390,3 +390,42 @@ def test_prefill_unknown_fallback_is_unchanged() -> None:
     header = _token_handoff_prefill(ISSUE_NUMBER, ATTEMPT_ID, None)
 
     assert "- last_work_commit: (unknown)" in header
+
+
+def test_trailing_annotation_after_revision_prefix_is_ignored(tmp_path: Path) -> None:
+    repo, base, work = _repo_with_work(tmp_path)
+    annotated = (
+        f"{work[:12]} (sealed; this run's work is UNCOMMITTED "
+        "and will be sealed by the harness)"
+    )
+    _write_note(repo, last_work_commit=annotated)
+    note = _commit_note(repo)
+
+    validation = _validate(repo, base, work, note)
+
+    assert validation.valid
+    assert validation.last_work_commit_warning is None
+
+
+def test_trailing_annotation_after_full_revision_is_ignored(tmp_path: Path) -> None:
+    repo, base, work = _repo_with_work(tmp_path)
+    _write_note(repo, last_work_commit=f"{work} (sealed)")
+    note = _commit_note(repo)
+
+    validation = _validate(repo, base, work, note)
+
+    assert validation.valid
+    assert validation.last_work_commit_warning is None
+
+
+def test_stale_commit_with_trailing_annotation_is_still_rejected(
+    tmp_path: Path,
+) -> None:
+    repo, base, work = _repo_with_work(tmp_path)
+    _write_note(repo, last_work_commit=f"{base} (some annotation)")
+    note = _commit_note(repo)
+
+    validation = _validate(repo, base, work, note)
+
+    assert not validation.valid
+    assert "last_work_commit" in validation.reason
