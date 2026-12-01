@@ -8862,6 +8862,9 @@ def _gate_section(
             "`- <severity>: <summary>` with severity `must-fix` for issues "
             "that must block completion and `suggestion` for advisory notes "
             "(for example: `- must-fix: data race in the token ledger`). "
+            "Report only findings still open when you finish: a finding fixed "
+            "in this run is either omitted or reported as `suggestion` with "
+            "what was done, and is never reported as `must-fix`. "
             "When the review found nothing, write a block containing only "
             "`none`. Only this block is collected as review evidence; "
             "findings written anywhere else are not collected.",

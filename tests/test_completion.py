@@ -13,6 +13,7 @@ from simple_coding_agent.completion import (
     ReviewFinding,
     VerificationRunner,
     VerificationOrderError,
+    is_resolved_finding_summary,
     parse_review_findings,
 )
 from simple_coding_agent.config import ProfileError, RepositoryProfile
@@ -498,3 +499,93 @@ def test_collected_suggestion_does_not_block_by_default() -> None:
     )
 
     assert decision.publication_eligible is True
+
+
+def test_resolved_must_fix_does_not_block_completion() -> None:
+    evaluator = CompletionEvaluator({"must-fix"})
+    parsed = parse_review_findings(
+        "```review-findings\n"
+        "- must-fix: duplicated call_id reported as awaiting result (fixed: lone-call check added)\n"
+        "- suggestion: rename for clarity\n"
+        "```"
+    )
+    assert parsed is not None
+    decision = evaluator.evaluate(
+        setup=command_result(), baseline=command_result(), commit_count=1,
+        acceptance_criteria_satisfied=True, final_check=command_result(),
+        model_status=ModelExecutionStatus.SUCCEEDED,
+        review=ReviewEvidence(parsed, 0, True),
+    )
+
+    assert decision.publication_eligible is True
+
+
+def test_resolved_note_variants_do_not_block_completion() -> None:
+    evaluator = CompletionEvaluator({"must-fix"})
+    parsed = parse_review_findings(
+        "```review-findings\n"
+        "- must-fix: fallback rows dropped the tag (resolved: set conversation from thread)\n"
+        "- must-fix: preview cap label said 256 KB (Fixed across contract and transcript routes)\n"
+        "```"
+    )
+    assert parsed is not None
+    decision = evaluator.evaluate(
+        setup=command_result(), baseline=command_result(), commit_count=1,
+        acceptance_criteria_satisfied=True, final_check=command_result(),
+        model_status=ModelExecutionStatus.SUCCEEDED,
+        review=ReviewEvidence(parsed, 0, True),
+    )
+
+    assert decision.publication_eligible is True
+
+
+def test_unresolved_must_fix_still_blocks_completion() -> None:
+    evaluator = CompletionEvaluator({"must-fix"})
+    parsed = parse_review_findings(
+        "```review-findings\n"
+        "- must-fix: data race in the ledger (fixed: unrelated typo)\n"
+        "- must-fix: data race in the ledger\n"
+        "```"
+    )
+    assert parsed is not None
+    decision = evaluator.evaluate(
+        setup=command_result(), baseline=command_result(), commit_count=1,
+        acceptance_criteria_satisfied=True, final_check=command_result(),
+        model_status=ModelExecutionStatus.SUCCEEDED,
+        review=ReviewEvidence(parsed, 0, True),
+    )
+
+    assert decision.outcome is AttemptOutcome.INCOMPLETE
+    assert decision.reasons == ("Final review has blocking findings.",)
+
+
+def test_fixed_mention_away_from_the_end_still_blocks() -> None:
+    assert not is_resolved_finding_summary("fixed latch still races under load")
+    assert not is_resolved_finding_summary("(fixed: typo) data race remains")
+    assert not is_resolved_finding_summary("data race (fixed: typo) still reproduces")
+    assert is_resolved_finding_summary("data race (fixed: guarded ledger)")
+    assert is_resolved_finding_summary("tag dropped (Resolved: set tag)")
+    assert is_resolved_finding_summary("label said 256 KB (Fixed across routes)")
+
+    evaluator = CompletionEvaluator({"must-fix"})
+    parsed = parse_review_findings(
+        "```review-findings\n- must-fix: fixed latch still races under load\n```"
+    )
+    assert parsed is not None
+    decision = evaluator.evaluate(
+        setup=command_result(), baseline=command_result(), commit_count=1,
+        acceptance_criteria_satisfied=True, final_check=command_result(),
+        model_status=ModelExecutionStatus.SUCCEEDED,
+        review=ReviewEvidence(parsed, 0, True),
+    )
+
+    assert decision.outcome is AttemptOutcome.INCOMPLETE
+
+
+def test_resolved_findings_stay_in_review_evidence() -> None:
+    parsed = parse_review_findings(
+        "```review-findings\n- must-fix: data race (fixed: guarded ledger)\n```"
+    )
+    assert parsed is not None
+    assert parsed[0].summary == "data race (fixed: guarded ledger)"
+    assert is_resolved_finding_summary(parsed[0].summary)

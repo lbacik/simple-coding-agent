@@ -206,6 +206,14 @@ def test_review_gate_section_keeps_review_instruction_for_ordinary_work() -> Non
     assert _MANDATORY_REVIEW_SENTENCE in section
 
 
+def test_review_gate_section_says_resolved_findings_are_not_must_fix() -> None:
+    section = _gate_section(profile(), ())
+
+    assert "review-findings" in section
+    assert "still open" in section
+    assert "never reported as `must-fix`" in section
+
+
 def test_base_changes_degrade_when_git_is_unavailable(tmp_path: Path) -> None:
     text = base_changes_text(tmp_path, "main", ("a.txt",))
 
