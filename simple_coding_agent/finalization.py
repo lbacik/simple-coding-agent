@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 from enum import StrEnum
-from typing import Protocol
+from typing import Any, Protocol
 
 from simple_coding_agent.attempt_state import AttemptCheckpoint, AttemptStateStore
 from simple_coding_agent.completion import AttemptOutcome
@@ -232,7 +232,6 @@ class FinalizeRequest:
     prepared: PreparedAttempt | None = None
     base_branch: str = "main"
     retain_branch: bool = False
-    mode: FinalizationMode = FinalizationMode.NORMAL
 
 
 @dataclass(frozen=True)
@@ -248,8 +247,44 @@ class Held:
     error: BaseException | None = None
 
 
-class HandoffPolicy(Protocol):
-    def __call__(
+class ReleasePolicy(Protocol):
+    """Release the tracker claim for a confirmed publication.
+
+    The mode-specific choice (policy release vs plain release) is bound when
+    the port is built. The lifecycle claim rides as an explicit argument, so
+    the replay path -- which never releases -- needs no claim in its types.
+    """
+
+    def release(self, outcome: AttemptOutcome, claim: Any) -> None: ...
+
+
+class WorkspacePort(Protocol):
+    """Workspace cleanup and dirty-tree reporting, already bound to the mode."""
+
+    def cleanup(
+        self,
+        prepared: PreparedAttempt,
+        *,
+        base_branch: str,
+        retain_branch: bool,
+    ) -> None: ...
+
+    def note_dirty_hold(self, error: DirtyWorkspaceError) -> None: ...
+
+
+class HandoffPort(Protocol):
+    """Operator-handoff checks, settlement, and ownership for finalization."""
+
+    def hold_required(
+        self,
+        *,
+        outcome: AttemptOutcome,
+        prepared: PreparedAttempt | None,
+        publication_started_at: datetime | None,
+        check_allowance: bool,
+    ) -> bool: ...
+
+    def resolve(
         self,
         *,
         outcome: AttemptOutcome,
@@ -258,21 +293,33 @@ class HandoffPolicy(Protocol):
         check_allowance: bool,
     ) -> bool | None: ...
 
+    def is_owned(self) -> bool: ...
 
-@dataclass(frozen=True)
-class FinalizationEffects:
-    release: Callable[[AttemptOutcome, FinalizationMode], None]
-    cleanup: Callable[[PreparedAttempt, str, bool, FinalizationMode], None]
-    check_handoff: HandoffPolicy
-    resolve_handoff: HandoffPolicy
-    write_outcome: Callable[[AttemptOutcome], str]
-    finish_completion: Callable[[AttemptOutcome, str, bool], None]
-    record_control: Callable[[AttemptOutcome], None]
-    handoff_owned: Callable[[], bool]
-    finish_replay: Callable[[], None]
-    workspace_held: Callable[[DirtyWorkspaceError, FinalizationMode], None]
-    report_hold: Callable[[str], None]
-    resolution_unavailable: Callable[[Exception], None]
+
+class AccountingPort(Protocol):
+    """Outcome records, completion bookkeeping, and replay sealing.
+
+    Checkpoint removal has one owner here: ``record_completion`` removes the
+    checkpoint after the durable ledger entry on the normal path, and
+    ``seal_after_replay`` removes it after replaying the recorded completion.
+    The finalizer itself only reads the checkpoint store.
+    """
+
+    def record_outcome(self, outcome: AttemptOutcome) -> str: ...
+
+    def record_completion(self, outcome: AttemptOutcome, completed_at: str) -> None: ...
+
+    def record_control(self, outcome: AttemptOutcome) -> None: ...
+
+    def seal_after_replay(self) -> None: ...
+
+
+class FinalizationEvents(Protocol):
+    """Operator-visible events emitted while finalization is held or degraded."""
+
+    def report_hold(self, detail: str) -> None: ...
+
+    def note_resolution_unavailable(self, error: Exception) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -282,14 +329,19 @@ class AttemptFinalizer:
     checkpoint: AttemptCheckpoint
     ledger: AttemptCompletionStore | None
     attempt_state: AttemptStateStore
-    effects: FinalizationEffects
+    mode: FinalizationMode
+    release: ReleasePolicy
+    workspace: WorkspacePort
+    handoff: HandoffPort
+    accounting: AccountingPort
+    events: FinalizationEvents
 
-    def finalize(self, request: FinalizeRequest) -> Finalized | Held:
+    def finalize(self, request: FinalizeRequest, *, claim: Any) -> Finalized | Held:
         """Run the closing sequence once, in its fixed order.
 
         Order: handoff hold check, issue release, workspace cleanup, a second
         handoff check without the publication allowance, outcome write,
-        ledger entry, completion bookkeeping, and handoff resolution. Anything
+        ledger entry, completion bookkeeping, and handoff settlement. Anything
         short of the ledger entry keeps the checkpoint, branch, and working
         tree for recovery; a crash before the ledger entry replays safely
         because publication, release, and accounting are idempotent. In
@@ -301,12 +353,12 @@ class AttemptFinalizer:
         if replayed is not None:
             return replayed
 
-        normal = request.mode is FinalizationMode.NORMAL
+        normal = self.mode is FinalizationMode.NORMAL
         publication = request.publication
         if (
             normal
             and publication.confirmed
-            and self.effects.check_handoff(
+            and self.handoff.hold_required(
                 outcome=request.outcome,
                 prepared=request.prepared,
                 publication_started_at=publication.started_at,
@@ -323,7 +375,7 @@ class AttemptFinalizer:
         release_error: BaseException | None = None
         if publication.confirmed:
             try:
-                self.effects.release(request.outcome, request.mode)
+                self.release.release(request.outcome, claim)
             except BaseException as error:
                 release_error = error
                 if not normal:
@@ -333,16 +385,15 @@ class AttemptFinalizer:
 
         if request.prepared is not None:
             try:
-                self.effects.cleanup(
+                self.workspace.cleanup(
                     request.prepared,
-                    request.base_branch,
-                    request.retain_branch
+                    base_branch=request.base_branch,
+                    retain_branch=request.retain_branch
                     or not publication.confirmed
-                    or request.mode is FinalizationMode.RECOVERY_RELEASE,
-                    request.mode,
+                    or self.mode is FinalizationMode.RECOVERY_RELEASE,
                 )
             except DirtyWorkspaceError as error:
-                self.effects.workspace_held(error, request.mode)
+                self.workspace.note_dirty_hold(error)
                 return self._hold(
                     request,
                     HeldReason.CLEANUP_FAILED,
@@ -370,7 +421,7 @@ class AttemptFinalizer:
                 FinalizationStage.BEFORE_RELEASE,
                 "publication is unconfirmed",
             )
-        if normal and self.effects.check_handoff(
+        if normal and self.handoff.hold_required(
             outcome=request.outcome,
             prepared=None,
             publication_started_at=publication.started_at,
@@ -391,7 +442,7 @@ class AttemptFinalizer:
         try:
             # Write the outcome first. A ledger entry then proves release and
             # cleanup finished, so a restart only replays idempotent bookkeeping.
-            completed_at = self.effects.write_outcome(request.outcome)
+            completed_at = self.accounting.record_outcome(request.outcome)
             if self.ledger is not None:
                 self.ledger.record(
                     attempt_id=self.checkpoint.started_at,
@@ -399,11 +450,7 @@ class AttemptFinalizer:
                     branch=branch,
                     outcome=request.outcome,
                 )
-            self.effects.finish_completion(
-                request.outcome,
-                completed_at,
-                request.mode is FinalizationMode.RECOVERY_RELEASE,
-            )
+            self.accounting.record_completion(request.outcome, completed_at)
         except SystemExit as error:
             if normal:
                 raise
@@ -425,7 +472,7 @@ class AttemptFinalizer:
                 error,
                 report=False,
             )
-        self._resolve_handoff(
+        self._settle_after_commit(
             request.outcome,
             prepared=None if normal else request.prepared,
             started_at=publication.started_at,
@@ -455,31 +502,30 @@ class AttemptFinalizer:
         if retained is None or retained.started_at != previous.attempt_id:
             return Finalized(previous.outcome)
 
-        self.effects.record_control(previous.outcome)
-        # Unlike the post-commit resolution in ``finalize``, an error here
+        self.accounting.record_control(previous.outcome)
+        # Unlike the post-commit settlement in ``finalize``, an error here
         # propagates: the leftover checkpoint is the last handle on retained
         # work, so it stays until a later replay resolves the handoff.
-        resolved = self.effects.resolve_handoff(
+        resolved = self.handoff.resolve(
             outcome=previous.outcome,
             prepared=None,
             publication_started_at=None,
             check_allowance=False,
         )
-        if resolved is False and self.effects.handoff_owned():
+        if resolved is False and self.handoff.is_owned():
             detail = (
                 "A failed operator handoff owns this attempt; the branch, "
                 "checkpoint, and working tree are preserved for recovery."
             )
-            self.effects.report_hold(detail)
+            self.events.report_hold(detail)
             return Held(
                 HeldReason.HANDOFF_NOT_FULFILLED, FinalizationStage.HANDOFF, detail
             )
 
-        self.attempt_state.delete()
-        self.effects.finish_replay()
+        self.accounting.seal_after_replay()
         return Finalized(previous.outcome)
 
-    def _resolve_handoff(
+    def _settle_after_commit(
         self,
         outcome: AttemptOutcome,
         *,
@@ -488,14 +534,14 @@ class AttemptFinalizer:
         check_allowance: bool,
     ) -> bool | None:
         try:
-            return self.effects.resolve_handoff(
+            return self.handoff.resolve(
                 outcome=outcome,
                 prepared=prepared,
                 publication_started_at=started_at,
                 check_allowance=check_allowance,
             )
         except Exception as error:
-            self.effects.resolution_unavailable(error)
+            self.events.note_resolution_unavailable(error)
             return None
 
     def _release_failed(self, request: FinalizeRequest, error: BaseException) -> Held:
@@ -517,8 +563,8 @@ class AttemptFinalizer:
         *,
         report: bool = True,
     ) -> Held:
-        if report and request.mode is FinalizationMode.NORMAL:
-            self.effects.report_hold(
+        if report and self.mode is FinalizationMode.NORMAL:
+            self.events.report_hold(
                 "Publication, release, or cleanup is unconfirmed, or a failed"
                 " operator handoff owns this attempt; the branch, checkpoint, "
                 "and working tree are preserved for recovery."

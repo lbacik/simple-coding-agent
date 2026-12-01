@@ -8,7 +8,6 @@ import copy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
-from functools import partial
 import os
 from pathlib import Path
 import random
@@ -59,7 +58,6 @@ from simple_coding_agent.finalization import (
     AttemptCompletionStore,
     AttemptFinalizer,
     CompletionStoreError,
-    FinalizationEffects,
     FinalizationMode,
     FinalizeRequest,
     Held,
@@ -3446,15 +3444,17 @@ class AgentLifecycle:
                 )
             )
         )
-        result = self._attempt_finalizer(checkpoint, claim=claim).finalize(
+        result = self._attempt_finalizer(
+            checkpoint, mode=FinalizationMode.RECOVERY_RETRY
+        ).finalize(
             FinalizeRequest(
                 outcome=outcome,
                 publication=PublicationState(confirmed=True),
                 prepared=prepared,
                 base_branch=profile.base_branch,
                 retain_branch=retain_branch,
-                mode=FinalizationMode.RECOVERY_RETRY,
-            )
+            ),
+            claim=claim,
         )
         if isinstance(result, Held):
             return False, (
@@ -3617,14 +3617,16 @@ class AgentLifecycle:
                 " the result comment could not be confirmed on GitHub;"
                 " the hold remains and no work was discarded."
             )
-        result = self._attempt_finalizer(checkpoint, claim=claim).finalize(
+        result = self._attempt_finalizer(
+            checkpoint, mode=FinalizationMode.RECOVERY_RELEASE
+        ).finalize(
             FinalizeRequest(
                 outcome=actual_outcome,
                 publication=PublicationState(confirmed=True),
                 prepared=prepared,
                 base_branch=profile.base_branch,
-                mode=FinalizationMode.RECOVERY_RELEASE,
-            )
+            ),
+            claim=claim,
         )
         if isinstance(result, Held):
             return False, (
@@ -6494,14 +6496,17 @@ class AgentLifecycle:
         archive: AttemptArchive | None,
     ) -> None:
         try:
-            result = self._attempt_finalizer(checkpoint, claim=claim, archive=archive).finalize(
+            result = self._attempt_finalizer(
+                checkpoint, archive=archive, mode=FinalizationMode.NORMAL
+            ).finalize(
                 FinalizeRequest(
                     outcome=outcome,
                     publication=PublicationState(comment_posted, publication_started_at),
                     prepared=prepared,
                     base_branch=profile.base_branch if profile is not None else "main",
                     retain_branch=retain_branch,
-                )
+                ),
+                claim=claim,
             )
             if isinstance(result, Held) and result.error is not None:
                 raise result.error
@@ -6513,14 +6518,13 @@ class AgentLifecycle:
         self,
         checkpoint: AttemptCheckpoint,
         *,
-        claim: Claim | None = None,
         archive: AttemptArchive | None = None,
+        mode: FinalizationMode = FinalizationMode.NORMAL,
     ) -> AttemptFinalizer:
         issue_number = checkpoint.issue_number
         attempt_id = checkpoint.started_at
 
-        def release(outcome: AttemptOutcome, mode: FinalizationMode) -> None:
-            assert claim is not None
+        def _release_impl(outcome: AttemptOutcome, claim: Claim) -> None:
             if mode is FinalizationMode.RECOVERY_RELEASE:
                 # Plain release does not advertise a successful handoff.
                 self._tracker.release_attempt(
@@ -6529,8 +6533,12 @@ class AgentLifecycle:
             else:
                 self._release(claim, outcome, checkpoint)
 
-        def cleanup(
-            prepared: PreparedAttempt, base_branch: str, retain_branch: bool, mode: FinalizationMode
+        class _ReleasePort:
+            def release(self, outcome: AttemptOutcome, claim: Claim) -> None:
+                _release_impl(outcome, claim)
+
+        def _cleanup_impl(
+            prepared: PreparedAttempt, *, base_branch: str, retain_branch: bool
         ) -> None:
             self._workspace.cleanup(
                 base_branch=base_branch,
@@ -6542,13 +6550,28 @@ class AgentLifecycle:
             if mode is not FinalizationMode.RECOVERY_RELEASE:
                 self._observe_and_remember_workspace_dirty(attempt_id)
 
-        def workspace_held(error: DirtyWorkspaceError, mode: FinalizationMode) -> None:
+        def _note_dirty_hold_impl(error: DirtyWorkspaceError) -> None:
             if mode is FinalizationMode.NORMAL:
                 self._hold_dirty_workspace(issue_number, error)
             elif mode is FinalizationMode.RECOVERY_RETRY:
                 self._emit_workspace_hold(issue_number, error)
 
-        def write_outcome(outcome: AttemptOutcome) -> str:
+        class _WorkspacePort:
+            def cleanup(
+                self,
+                prepared: PreparedAttempt,
+                *,
+                base_branch: str,
+                retain_branch: bool,
+            ) -> None:
+                _cleanup_impl(
+                    prepared, base_branch=base_branch, retain_branch=retain_branch
+                )
+
+            def note_dirty_hold(self, error: DirtyWorkspaceError) -> None:
+                _note_dirty_hold_impl(error)
+
+        def _record_outcome_impl(outcome: AttemptOutcome) -> str:
             nonlocal archive
             if archive is None:
                 archive = self._archive_for(issue_number, attempt_id)
@@ -6561,47 +6584,108 @@ class AgentLifecycle:
             self._backfill_archived_pull_request(archive, attempt_id)
             return completed_at
 
-        def finish_completion(outcome: AttemptOutcome, completed_at: str, released: bool) -> None:
+        def _record_completion_impl(outcome: AttemptOutcome, completed_at: str) -> None:
             self._finish_attempt_completion(
-                checkpoint, outcome, archive, completed_at, released=released
+                checkpoint,
+                outcome,
+                archive,
+                completed_at,
+                released=(mode is FinalizationMode.RECOVERY_RELEASE),
             )
 
-        def finish_replay() -> None:
+        def _seal_after_replay_impl() -> None:
+            # Checkpoint removal has one owner: accounting. The normal path
+            # removes it inside ``_finish_attempt_completion``; the replay
+            # path removes it here before sealing, matching the order the
+            # finalizer used before (delete, then seal).
+            self._attempt_state.delete()
             self._seal_archive_and_emit(
                 self._archive_for(issue_number, attempt_id), attempt_id, issue_number=issue_number
             )
             self._telemetry_finish()
 
-        return AttemptFinalizer(
-            checkpoint=checkpoint,
-            ledger=self._completion_store,
-            attempt_state=self._attempt_state,
-            effects=FinalizationEffects(
-                release=release,
-                cleanup=cleanup,
-                check_handoff=partial(
-                    self._hold_failed_handoff, issue_number=issue_number, attempt_id=attempt_id
-                ),
-                resolve_handoff=partial(
-                    self._resolve_pending_handoff, issue_number=issue_number, attempt_id=attempt_id
-                ),
-                write_outcome=write_outcome,
-                finish_completion=finish_completion,
-                record_control=partial(self._record_control_finalization, attempt_id),
-                handoff_owned=partial(self._handoff_owned_by_attempt, attempt_id),
-                finish_replay=finish_replay,
-                workspace_held=workspace_held,
-                report_hold=partial(
-                    self._event_log, "attempt_finalization_held",
-                    level="WARNING", issue_number=issue_number,
-                ),
-                resolution_unavailable=lambda error: self._event_log(
+        self_outer = self
+
+        class _AccountingPort:
+            def record_outcome(self, outcome: AttemptOutcome) -> str:
+                return _record_outcome_impl(outcome)
+
+            def record_completion(
+                self, outcome: AttemptOutcome, completed_at: str
+            ) -> None:
+                _record_completion_impl(outcome, completed_at)
+
+            def record_control(self, outcome: AttemptOutcome) -> None:
+                self_outer._record_control_finalization(attempt_id, outcome)
+
+            def seal_after_replay(self) -> None:
+                _seal_after_replay_impl()
+
+        class _HandoffPort:
+            def hold_required(
+                self,
+                *,
+                outcome: AttemptOutcome,
+                prepared: PreparedAttempt | None,
+                publication_started_at: datetime | None = None,
+                check_allowance: bool = True,
+            ) -> bool:
+                return self_outer._hold_failed_handoff(
+                    issue_number=issue_number,
+                    attempt_id=attempt_id,
+                    outcome=outcome,
+                    prepared=prepared,
+                    publication_started_at=publication_started_at,
+                    check_allowance=check_allowance,
+                )
+
+            def resolve(
+                self,
+                *,
+                outcome: AttemptOutcome,
+                prepared: PreparedAttempt | None,
+                publication_started_at: datetime | None = None,
+                check_allowance: bool = True,
+            ) -> bool | None:
+                return self_outer._resolve_pending_handoff(
+                    issue_number=issue_number,
+                    outcome=outcome,
+                    prepared=prepared,
+                    attempt_id=attempt_id,
+                    publication_started_at=publication_started_at,
+                    check_allowance=check_allowance,
+                )
+
+            def is_owned(self) -> bool:
+                return self_outer._handoff_owned_by_attempt(attempt_id)
+
+        class _EventsPort:
+            def report_hold(self, detail: str) -> None:
+                self_outer._event_log(
+                    "attempt_finalization_held",
+                    detail,
+                    level="WARNING",
+                    issue_number=issue_number,
+                )
+
+            def note_resolution_unavailable(self, error: Exception) -> None:
+                self_outer._event_log(
                     "operator_handoff_resolution_unavailable",
                     f"{_exception_detail(error)} The pending handoff keeps waiting;",
                     level="ERROR",
                     issue_number=issue_number,
-                ),
-            ),
+                )
+
+        return AttemptFinalizer(
+            checkpoint=checkpoint,
+            ledger=self._completion_store,
+            attempt_state=self._attempt_state,
+            mode=mode,
+            release=_ReleasePort(),
+            workspace=_WorkspacePort(),
+            handoff=_HandoffPort(),
+            accounting=_AccountingPort(),
+            events=_EventsPort(),
         )
 
     def _finish_attempt_completion(

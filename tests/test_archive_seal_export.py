@@ -517,13 +517,13 @@ def test_release_without_a_terminal_outcome_seals_as_released(
     archive = AttemptArchive(tmp_path, issue_number=7, started_at=started_at)
 
     result = lifecycle._attempt_finalizer(  # noqa: SLF001 - release finalization seam
-        checkpoint, claim=claim, archive=archive
+        checkpoint, archive=archive, mode=FinalizationMode.RECOVERY_RELEASE
     ).finalize(
         FinalizeRequest(
             outcome=AttemptOutcome.INCOMPLETE,
             publication=PublicationState(confirmed=True),
-            mode=FinalizationMode.RECOVERY_RELEASE,
-        )
+        ),
+        claim=claim,
     )
     assert result == Finalized(AttemptOutcome.INCOMPLETE)
 

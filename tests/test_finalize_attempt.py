@@ -13,7 +13,6 @@ from simple_coding_agent.completion import AttemptOutcome
 from simple_coding_agent.finalization import (
     AttemptCompletionStore,
     AttemptFinalizer,
-    FinalizationEffects,
     FinalizationMode,
     FinalizationStage,
     Finalized,
@@ -33,20 +32,22 @@ REQUEST = FinalizeRequest(
     prepared=PREPARED,
     base_branch="develop",
 )
+CLAIM = object()
 
 
 class Effects:
+    """Small fakes grouped by the finalizer's narrow ports."""
+
     def __init__(self, root: Path) -> None:
         self.state = AttemptStateStore(root, clock=lambda: STARTED)
         self.ledger = AttemptCompletionStore(root)
         self.checkpoint = self.state.start(issue_number=24, branch=CHECKPOINT_BRANCH)
+        self.claim = CLAIM
         self.calls: list[str] = []
         self.handoff_checks: list[tuple[PreparedAttempt | None, datetime | None]] = []
         self.handoff_outcomes: list[AttemptOutcome] = []
         self.control_outcomes: list[AttemptOutcome] = []
-        self.cleanup_args: list[
-            tuple[PreparedAttempt, str, bool, FinalizationMode]
-        ] = []
+        self.cleanup_args: list[tuple[PreparedAttempt, str, bool]] = []
         self.held_messages: list[str] = []
         self.resolution_errors: list[Exception] = []
         self.hold_before = False
@@ -58,83 +59,104 @@ class Effects:
         self.finish_error: Exception | None = None
         self.handoff_error: Exception | None = None
 
-    def finalizer(self) -> AttemptFinalizer:
+    def finalizer(
+        self, mode: FinalizationMode = FinalizationMode.NORMAL
+    ) -> AttemptFinalizer:
+        effects = self
+        released = mode is FinalizationMode.RECOVERY_RELEASE
+
+        class _Release:
+            def release(self, outcome: AttemptOutcome, claim: object) -> None:
+                assert claim is effects.claim
+                effects.calls.append("release")
+                if effects.release_error is not None:
+                    raise effects.release_error
+
+        class _Workspace:
+            def cleanup(
+                self,
+                prepared: PreparedAttempt,
+                *,
+                base_branch: str,
+                retain_branch: bool,
+            ) -> None:
+                effects.calls.append("cleanup")
+                effects.cleanup_args.append((prepared, base_branch, retain_branch))
+                if effects.cleanup_error is not None:
+                    raise effects.cleanup_error
+
+            def note_dirty_hold(self, error: DirtyWorkspaceError) -> None:
+                effects.calls.append("dirty")
+
+        class _Handoff:
+            def hold_required(
+                self, *, outcome, prepared, publication_started_at, check_allowance
+            ) -> bool:
+                effects.calls.append(
+                    "pre-release hold" if check_allowance else "post-cleanup hold"
+                )
+                effects.handoff_checks.append((prepared, publication_started_at))
+                return effects.hold_before if check_allowance else effects.hold_after
+
+            def resolve(
+                self, *, outcome, prepared, publication_started_at, check_allowance
+            ) -> bool | None:
+                effects.calls.append("resolve handoff")
+                effects.handoff_outcomes.append(outcome)
+                if effects.handoff_error is not None:
+                    raise effects.handoff_error
+                return not effects.handoff_failed
+
+            def is_owned(self) -> bool:
+                return effects.handoff_failed
+
+        class _Accounting:
+            def record_outcome(self, outcome: AttemptOutcome) -> str:
+                effects.calls.append("write outcome")
+                assert effects.ledger.get(effects.checkpoint.started_at) is None
+                if effects.accounting_error is not None:
+                    raise effects.accounting_error
+                return effects.checkpoint.started_at
+
+            def record_completion(
+                self, outcome: AttemptOutcome, completed_at: str
+            ) -> None:
+                effects.calls.append(
+                    "finish release" if released else "finish completion"
+                )
+                assert completed_at == effects.checkpoint.started_at
+                assert effects.ledger.get(effects.checkpoint.started_at).outcome is outcome
+                if effects.finish_error is not None:
+                    raise effects.finish_error
+                self.record_control(outcome)
+                effects.state.delete()
+
+            def record_control(self, outcome: AttemptOutcome) -> None:
+                effects.calls.append("record control")
+                effects.control_outcomes.append(outcome)
+
+            def seal_after_replay(self) -> None:
+                effects.calls.append("seal after replay")
+                effects.state.delete()
+
+        class _Events:
+            def report_hold(self, detail: str) -> None:
+                effects.held_messages.append(detail)
+
+            def note_resolution_unavailable(self, error: Exception) -> None:
+                effects.resolution_errors.append(error)
+
         return AttemptFinalizer(
-            self.checkpoint,
-            self.ledger,
-            self.state,
-            FinalizationEffects(
-                release=self.release,
-                cleanup=self.cleanup,
-                check_handoff=self.check_handoff,
-                resolve_handoff=self.resolve_handoff,
-                write_outcome=self.write_outcome,
-                finish_completion=self.finish_completion,
-                record_control=self.record_control,
-                handoff_owned=lambda: self.handoff_failed,
-                finish_replay=lambda: self.calls.append("seal after replay"),
-                workspace_held=lambda error, mode: self.calls.append("dirty"),
-                report_hold=self.held_messages.append,
-                resolution_unavailable=self.resolution_errors.append,
-            ),
+            effects.checkpoint,
+            effects.ledger,
+            effects.state,
+            mode,
+            _Release(),
+            _Workspace(),
+            _Handoff(),
+            _Accounting(),
+            _Events(),
         )
-
-    def release(self, outcome: AttemptOutcome, mode: FinalizationMode) -> None:
-        self.calls.append("release")
-        if self.release_error is not None:
-            raise self.release_error
-
-    def cleanup(
-        self,
-        prepared: PreparedAttempt,
-        base_branch: str,
-        retain: bool,
-        mode: FinalizationMode,
-    ) -> None:
-        self.calls.append("cleanup")
-        self.cleanup_args.append((prepared, base_branch, retain, mode))
-        if self.cleanup_error is not None:
-            raise self.cleanup_error
-
-    def check_handoff(
-        self, *, outcome, prepared, publication_started_at, check_allowance
-    ) -> bool:
-        self.calls.append(
-            "pre-release hold" if check_allowance else "post-cleanup hold"
-        )
-        self.handoff_checks.append((prepared, publication_started_at))
-        return self.hold_before if check_allowance else self.hold_after
-
-    def resolve_handoff(
-        self, *, outcome, prepared, publication_started_at, check_allowance
-    ) -> bool:
-        self.calls.append("resolve handoff")
-        self.handoff_outcomes.append(outcome)
-        if self.handoff_error is not None:
-            raise self.handoff_error
-        return not self.handoff_failed
-
-    def write_outcome(self, outcome: AttemptOutcome) -> str:
-        self.calls.append("write outcome")
-        assert self.ledger.get(self.checkpoint.started_at) is None
-        if self.accounting_error is not None:
-            raise self.accounting_error
-        return self.checkpoint.started_at
-
-    def finish_completion(
-        self, outcome: AttemptOutcome, completed_at: str, released: bool
-    ) -> None:
-        self.calls.append("finish release" if released else "finish completion")
-        assert completed_at == self.checkpoint.started_at
-        assert self.ledger.get(self.checkpoint.started_at).outcome is outcome
-        if self.finish_error is not None:
-            raise self.finish_error
-        self.record_control(outcome)
-        self.state.delete()
-
-    def record_control(self, outcome: AttemptOutcome) -> None:
-        self.calls.append("record control")
-        self.control_outcomes.append(outcome)
 
 
 def test_finalizes_in_order_and_checks_only_the_first_publication_allowance(
@@ -142,7 +164,7 @@ def test_finalizes_in_order_and_checks_only_the_first_publication_allowance(
 ) -> None:
     effects = Effects(tmp_path)
 
-    assert effects.finalizer().finalize(REQUEST) == Finalized(AttemptOutcome.COMPLETE)
+    assert effects.finalizer().finalize(REQUEST, claim=effects.claim) == Finalized(AttemptOutcome.COMPLETE)
 
     assert effects.calls == [
         "pre-release hold",
@@ -155,9 +177,7 @@ def test_finalizes_in_order_and_checks_only_the_first_publication_allowance(
         "resolve handoff",
     ]
     assert effects.handoff_checks == [(PREPARED, STARTED), (None, STARTED)]
-    assert effects.cleanup_args == [
-        (PREPARED, "develop", False, FinalizationMode.NORMAL)
-    ]
+    assert effects.cleanup_args == [(PREPARED, "develop", False)]
     assert effects.ledger.get(effects.checkpoint.started_at).branch == PREPARED.branch
     assert effects.state.read() is None
 
@@ -220,7 +240,7 @@ def test_a_hold_preserves_the_checkpoint_and_skips_the_ledger(
     }
     setattr(effects, failure, failures[failure])
 
-    result = effects.finalizer().finalize(REQUEST)
+    result = effects.finalizer().finalize(REQUEST, claim=effects.claim)
 
     assert isinstance(result, Held)
     assert (result.reason, result.stage) == (reason, stage)
@@ -240,7 +260,7 @@ def test_a_cleanup_error_holds_with_the_error_for_the_live_caller(
     if release_fails:
         effects.release_error = RuntimeError("release failed")
 
-    result = effects.finalizer().finalize(REQUEST)
+    result = effects.finalizer().finalize(REQUEST, claim=effects.claim)
 
     assert isinstance(result, Held)
     assert (result.reason, result.stage) == (
@@ -260,13 +280,11 @@ def test_a_live_release_error_still_cleans_up_and_is_carried_to_the_caller(
     effects = Effects(tmp_path)
     effects.release_error = RuntimeError("release failed")
 
-    result = effects.finalizer().finalize(REQUEST)
+    result = effects.finalizer().finalize(REQUEST, claim=effects.claim)
 
     assert isinstance(result, Held)
     assert result.error is effects.release_error
-    assert effects.cleanup_args == [
-        (PREPARED, "develop", False, FinalizationMode.NORMAL)
-    ]
+    assert effects.cleanup_args == [(PREPARED, "develop", False)]
 
 
 def test_unconfirmed_publication_cleans_up_but_retains_the_branch(
@@ -277,14 +295,12 @@ def test_unconfirmed_publication_cleans_up_but_retains_the_branch(
         REQUEST, publication=PublicationState(confirmed=False, started_at=STARTED)
     )
 
-    result = effects.finalizer().finalize(request)
+    result = effects.finalizer().finalize(request, claim=effects.claim)
 
     assert isinstance(result, Held)
     assert result.reason is HeldReason.PUBLICATION_UNCONFIRMED
     assert effects.calls == ["cleanup"]
-    assert effects.cleanup_args == [
-        (PREPARED, "develop", True, FinalizationMode.NORMAL)
-    ]
+    assert effects.cleanup_args == [(PREPARED, "develop", True)]
     assert effects.state.read() == effects.checkpoint
     assert effects.ledger.read_all() == {}
 
@@ -302,7 +318,7 @@ def test_operator_recovery_bypasses_handoff_holds(
     effects = Effects(tmp_path)
     effects.hold_before = effects.hold_after = True
 
-    assert effects.finalizer().finalize(replace(REQUEST, mode=mode)) == Finalized(
+    assert effects.finalizer(mode).finalize(REQUEST, claim=effects.claim) == Finalized(
         REQUEST.outcome
     )
 
@@ -314,7 +330,7 @@ def test_operator_recovery_bypasses_handoff_holds(
         "record control",
         "resolve handoff",
     ]
-    assert effects.cleanup_args == [(PREPARED, "develop", retains_branch, mode)]
+    assert effects.cleanup_args == [(PREPARED, "develop", retains_branch)]
     assert effects.state.read() is None
 
 
@@ -327,7 +343,7 @@ def test_operator_release_failure_stops_before_cleanup(
     effects = Effects(tmp_path)
     effects.release_error = RuntimeError("release failed")
 
-    result = effects.finalizer().finalize(replace(REQUEST, mode=mode))
+    result = effects.finalizer(mode).finalize(REQUEST, claim=effects.claim)
 
     assert isinstance(result, Held)
     assert result.reason is HeldReason.RELEASE_FAILED
@@ -345,7 +361,7 @@ def test_no_prepared_workspace_records_the_durable_checkpoint_branch(
         REQUEST, prepared=None, outcome=outcome, publication=PublicationState(True)
     )
 
-    assert effects.finalizer().finalize(request) == Finalized(outcome)
+    assert effects.finalizer().finalize(request, claim=effects.claim) == Finalized(outcome)
 
     assert "cleanup" not in effects.calls
     assert effects.handoff_checks == [(None, None), (None, None)]
@@ -358,7 +374,7 @@ def test_crash_after_ledger_write_replays_only_the_recorded_completion(
 ) -> None:
     effects = Effects(tmp_path)
     effects.finish_error = RuntimeError("control temporarily unavailable")
-    initial = effects.finalizer().finalize(REQUEST)
+    initial = effects.finalizer().finalize(REQUEST, claim=effects.claim)
     assert isinstance(initial, Held)
     assert initial.reason is HeldReason.ACCOUNTING_FAILED
     entry = effects.ledger.get(effects.checkpoint.started_at)
@@ -367,7 +383,7 @@ def test_crash_after_ledger_write_replays_only_the_recorded_completion(
     effects.calls.clear()
     request = replace(REQUEST, outcome=AttemptOutcome.INFRASTRUCTURE_ERROR)
 
-    assert effects.finalizer().finalize(request) == Finalized(REQUEST.outcome)
+    assert effects.finalizer().finalize(request, claim=effects.claim) == Finalized(REQUEST.outcome)
 
     assert effects.calls == ["record control", "resolve handoff", "seal after replay"]
     assert effects.control_outcomes == [REQUEST.outcome]
@@ -379,7 +395,7 @@ def test_crash_after_ledger_write_replays_only_the_recorded_completion(
 def test_replaying_a_completed_attempt_preserves_the_next_checkpoint(tmp_path: Path) -> None:
     effects = Effects(tmp_path)
     finalizer = effects.finalizer()
-    assert finalizer.finalize(REQUEST) == Finalized(REQUEST.outcome)
+    assert finalizer.finalize(REQUEST, claim=effects.claim) == Finalized(REQUEST.outcome)
     subsequent = effects.state.start(issue_number=25, branch="agent/issue-25")
     effects.calls.clear()
 
@@ -438,7 +454,7 @@ def test_handoff_resolution_error_does_not_turn_a_completion_into_a_hold(
     effects = Effects(tmp_path)
     effects.handoff_error = RuntimeError("handoff store temporarily unavailable")
 
-    result = effects.finalizer().finalize(replace(REQUEST, mode=mode))
+    result = effects.finalizer(mode).finalize(REQUEST, claim=effects.claim)
 
     assert result == Finalized(REQUEST.outcome)
     assert effects.resolution_errors == [effects.handoff_error]
