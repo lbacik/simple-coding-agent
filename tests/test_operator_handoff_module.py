@@ -242,6 +242,94 @@ def test_completion_cause_rejects_a_blown_absolute_deadline() -> None:
     assert "360-second" in cause
 
 
+def test_completion_cause_rejects_an_ordinary_outcome() -> None:
+    snapshot = {"accepted_at": "2026-09-22T00:00:00Z", "begun": True}
+
+    cause = handoff_completion_cause(
+        snapshot,
+        outcome_value="complete",
+        handoff_outcome_value="handoff",
+        note_valid=True,
+        note_why="valid",
+        begun=True,
+        publication_started_at=None,
+        now=ACCEPTED_AT,
+    )
+
+    assert "ordinary outcome complete" in cause
+
+
+def test_completion_cause_rejects_an_invalid_note() -> None:
+    snapshot = {"accepted_at": "2026-09-22T00:00:00Z", "begun": True}
+
+    cause = handoff_completion_cause(
+        snapshot,
+        outcome_value="handoff",
+        handoff_outcome_value="handoff",
+        note_valid=False,
+        note_why="Handoff note is missing a valid `reason` field.",
+        begun=True,
+        publication_started_at=None,
+        now=ACCEPTED_AT,
+    )
+
+    assert "not a valid operator note" in cause
+    assert "valid `reason`" in cause
+
+
+def test_completion_cause_rejects_a_note_with_the_wrong_reason() -> None:
+    snapshot = {"accepted_at": "2026-09-22T00:00:00Z", "begun": True}
+
+    cause = handoff_completion_cause(
+        snapshot,
+        outcome_value="handoff",
+        handoff_outcome_value="handoff",
+        note_valid=False,
+        note_why="the note cites reason 'token_soft_threshold' instead of"
+        " `operator_request`",
+        begun=True,
+        publication_started_at=None,
+        now=ACCEPTED_AT,
+    )
+
+    assert "not a valid operator note" in cause
+    assert "operator_request" in cause
+
+
+def test_completion_cause_rejects_a_blown_publication_allowance() -> None:
+    snapshot = {"accepted_at": "2026-09-22T00:00:00Z", "begun": True}
+
+    cause = handoff_completion_cause(
+        snapshot,
+        outcome_value="handoff",
+        handoff_outcome_value="handoff",
+        note_valid=True,
+        note_why="valid",
+        begun=True,
+        publication_started_at=ACCEPTED_AT,
+        now=ACCEPTED_AT + timedelta(seconds=130),
+    )
+
+    assert "120 seconds" in cause
+
+
+def test_completion_cause_rejects_a_missing_acceptance_time() -> None:
+    snapshot = {"accepted_at": "bogus", "begun": True}
+
+    cause = handoff_completion_cause(
+        snapshot,
+        outcome_value="handoff",
+        handoff_outcome_value="handoff",
+        note_valid=True,
+        note_why="valid",
+        begun=True,
+        publication_started_at=None,
+        now=ACCEPTED_AT,
+    )
+
+    assert "acceptance time is unavailable" in cause
+
+
 def test_verdict_distinguishes_hold_from_foreign_failure() -> None:
     assert (
         classify_verdict("accepted", completion_cause=None, owned_by_attempt=True)

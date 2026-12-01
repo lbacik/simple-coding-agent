@@ -119,6 +119,19 @@ def test_note_naming_stale_work_is_invalid(tmp_path: Path) -> None:
     assert "last_work_commit" in validation.reason
 
 
+def test_note_with_a_disallowed_reason_is_invalid(tmp_path: Path) -> None:
+    write_note(tmp_path, note_body(reason="bogus_reason"))
+    note_commit = AttemptCommit(NOTE_REV, "Handoff note")
+    commits = [note_commit, AttemptCommit(WORK_REV, "Half-finish the parser")]
+
+    validation = validate_handoff_note(
+        note_commit, commits, ISSUE_NUMBER, tmp_path, BASE_REV
+    )
+
+    assert validation.valid is False
+    assert "valid `reason`" in validation.reason
+
+
 def test_operator_request_reason_is_recognised() -> None:
     assert is_operator_request_note(note_body(reason="operator_request")) is True
     assert is_operator_request_note(note_body(reason="token_soft_threshold")) is False
