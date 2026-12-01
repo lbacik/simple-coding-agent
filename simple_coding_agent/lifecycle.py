@@ -160,24 +160,23 @@ from simple_coding_agent.github_tracker import (
     ineligibility_reason,
 )
 from simple_coding_agent.model_execution import ModelExecution, ModelExecutionStatus, ModelExecutor
+from simple_coding_agent.completion import command_failure_detail
 from simple_coding_agent.handoff_note import (
-    OPERATOR_HANDOFF_REASON as _OPERATOR_HANDOFF_REASON,
-    RECOVERED_NOTE_PROVENANCE as _RECOVERED_NOTE_PROVENANCE,
-    build_emergency_handoff_note as _build_emergency_handoff_note,
-    classify_handoff_reason as _classify_handoff_reason,
-    command_failure_detail as _command_failure_detail,
-    emit_handoff_note_events as _emit_handoff_note_events,
-    extract_recovered_handoff_note as _extract_recovered_handoff_note,
-    git_diff_stat as _git_diff_stat,
-    is_operator_request_note as _is_operator_request_note,
-    last_check_call as _last_check_call,
-    main_thread_handoff_invoked as _main_thread_handoff_invoked,
-    parse_handoff_note_fields as _parse_handoff_note_fields,
-    previous_complete_note as _previous_complete_note,
-    read_handoff_note as _read_handoff_note,
-    recovered_note_names_expected_work as _recovered_note_names_expected_work,
-    this_attempt_note_commit_revisions as _this_attempt_note_commit_revisions,
-    validate_handoff_note as _validate_handoff_note,
+    OPERATOR_HANDOFF_REASON,
+    RECOVERED_NOTE_PROVENANCE,
+    build_emergency_handoff_note,
+    classify_handoff_reason,
+    emit_handoff_note_events,
+    extract_recovered_handoff_note,
+    git_diff_stat,
+    is_operator_request_note,
+    last_check_call,
+    main_thread_handoff_invoked,
+    parse_handoff_note_fields,
+    previous_complete_note,
+    read_handoff_note,
+    recovered_note_names_expected_work,
+    validate_handoff_note_for_attempt,
 )
 from simple_coding_agent.control_acknowledgement import CommandAcknowledgement as _HandoffAck
 from simple_coding_agent.operator_handoff import (
@@ -580,7 +579,7 @@ class ModelAttemptRunner:
             failed_baseline = preparation.baseline
         if failed_baseline is not None and fresh_baseline_tolerated:
             sources = _red_baseline_tolerance_sources(claim.issue, profile)
-            detail = _command_failure_detail(failed_baseline)
+            detail = command_failure_detail(failed_baseline)
             source_text = f" ({', '.join(sources)})" if sources else ""
             self._event_log(
                 "red_baseline_tolerated",
@@ -774,7 +773,7 @@ class ModelAttemptRunner:
                 prepared, claim.issue.number, attempt_id=attempt_id
             )
             if existing_note_commit is None:
-                recovered_block = _extract_recovered_handoff_note(
+                recovered_block = extract_recovered_handoff_note(
                     execution.last_assistant_text,
                     claim.issue.number,
                     attempt_id,
@@ -786,14 +785,14 @@ class ModelAttemptRunner:
                         if pre_note_commits
                         else prepared.base_revision
                     )
-                    if _recovered_note_names_expected_work(
+                    if recovered_note_names_expected_work(
                         recovered_block,
                         expected_work_commit,
                         self._workspace.working_directory,
                     ):
                         recovered_content = (
                             f"{recovered_block.rstrip()}\n\n"
-                            f"{_RECOVERED_NOTE_PROVENANCE}\n"
+                            f"{RECOVERED_NOTE_PROVENANCE}\n"
                         )
                         self._workspace.commit_handoff_note(
                             claim.issue.number, recovered_content
@@ -867,7 +866,7 @@ class ModelAttemptRunner:
                     preparation=preparation,
                     archive=archive,
                     profile=profile,
-                    reason=_classify_handoff_reason(execution),
+                    reason=classify_handoff_reason(execution),
                 )
             execution = replace(execution, status=ModelExecutionStatus.HANDOFF_REQUESTED)
         elif (
@@ -957,7 +956,7 @@ class ModelAttemptRunner:
             if not final_check.succeeded:
                 self._event_log(
                     "final_check_failed",
-                    _command_failure_detail(final_check),
+                    command_failure_detail(final_check),
                     level="ERROR",
                     issue_number=claim.issue.number,
                 )
@@ -1090,19 +1089,10 @@ class ModelAttemptRunner:
                 )
         handoff_rejection_reason: str | None = None
         if decision.outcome is AttemptOutcome.HANDOFF:
-            validation = _validate_handoff_note(
-                self._workspace.handoff_note_commit(
-                    prepared, claim.issue.number, attempt_id=attempt_id
-                ),
-                commits,
-                claim.issue.number,
-                self._workspace.working_directory,
-                prepared.base_revision,
-                note_commit_revisions=_this_attempt_note_commit_revisions(
-                    self._workspace, prepared, claim.issue.number, attempt_id
-                ),
+            validation = validate_handoff_note_for_attempt(
+                self._workspace, prepared, claim.issue.number, attempt_id, commits
             )
-            _emit_handoff_note_events(
+            emit_handoff_note_events(
                 self._event_log, claim.issue.number, validation
             )
             if not validation.valid:
@@ -1136,7 +1126,7 @@ class ModelAttemptRunner:
         details = execution.explanation
         note_commit_sha = None
         if decision.outcome is AttemptOutcome.HANDOFF:
-            details = _read_handoff_note(
+            details = read_handoff_note(
                 self._workspace.working_directory, claim.issue.number
             )
             note_commit = self._workspace.handoff_note_commit(
@@ -1357,13 +1347,13 @@ class ModelAttemptRunner:
             return
         if decision.outcome is AttemptOutcome.HANDOFF:
             reason = self._operator_note_reason(claim.issue.number)
-            if reason != _OPERATOR_HANDOFF_REASON:
+            if reason != OPERATOR_HANDOFF_REASON:
                 control.fail(
                     served_request_id,
                     _handoff_invalid_note_reason(
                         served_request_id,
                         reason,
-                        expected_reason=_OPERATOR_HANDOFF_REASON,
+                        expected_reason=OPERATOR_HANDOFF_REASON,
                     ),
                 )
             return
@@ -1376,14 +1366,14 @@ class ModelAttemptRunner:
         """Read the committed handoff note's reason, if it can be read."""
 
         try:
-            text = _read_handoff_note(
+            text = read_handoff_note(
                 self._workspace.working_directory, issue_number
             )
         except Exception:
             return None
         if not isinstance(text, str) or not text:
             return None
-        return _parse_handoff_note_fields(text).get("reason")
+        return parse_handoff_note_fields(text).get("reason")
 
     def _commit_emergency_handoff_note(
         self,
@@ -1407,13 +1397,13 @@ class ModelAttemptRunner:
         caller validates and publishes the note it just wrote.
         """
 
-        note_content = _build_emergency_handoff_note(
+        note_content = build_emergency_handoff_note(
             issue_number=claim.issue.number,
             started_at=attempt_id,
             reason=reason,
             last_work_commit=commits[0].revision if commits else prepared.base_revision,
             explanation=execution.explanation,
-            diff_stat=_git_diff_stat(
+            diff_stat=git_diff_stat(
                 self._workspace.working_directory,
                 prepared.base_revision,
                 seal_commit.revision if seal_commit is not None else prepared.branch,
@@ -1428,11 +1418,11 @@ class ModelAttemptRunner:
             ),
             edited_files=tuple(execution.edited_files),
             last_assistant_text=execution.last_assistant_text,
-            handoff_skill_invoked=_main_thread_handoff_invoked(
+            handoff_skill_invoked=main_thread_handoff_invoked(
                 execution.skill_events
             ),
             tool_calls=tuple(execution.tool_calls),
-            last_check_call=_last_check_call(
+            last_check_call=last_check_call(
                 tuple(execution.bash_calls), profile.check
             ),
             baseline_result=(
@@ -1445,7 +1435,7 @@ class ModelAttemptRunner:
             session_id=getattr(
                 self._model_executor, "cli_session_id", None
             ),
-            previous_note=_previous_complete_note(
+            previous_note=previous_complete_note(
                 self._workspace, prepared, claim.issue.number
             ),
         )
@@ -1499,7 +1489,7 @@ class ModelAttemptRunner:
         if not preparation.setup.succeeded:
             self._event_log(
                 "setup_failed",
-                _command_failure_detail(preparation.setup),
+                command_failure_detail(preparation.setup),
                 level="ERROR",
                 issue_number=claim.issue.number,
             )
@@ -1510,7 +1500,7 @@ class ModelAttemptRunner:
             if not preparation.baseline.succeeded:
                 self._event_log(
                     "baseline_check_failed",
-                    _command_failure_detail(preparation.baseline),
+                    command_failure_detail(preparation.baseline),
                     level="WARNING" if baseline_tolerated else "ERROR",
                     issue_number=claim.issue.number,
                 )
@@ -1560,9 +1550,9 @@ class ModelAttemptRunner:
             _log_completion_decision(self._event_log, claim.issue.number, decision)
             details = decision.reasons[0] if decision.reasons else None
             if not preparation.setup.succeeded:
-                failure_detail = _command_failure_detail(preparation.setup)
+                failure_detail = command_failure_detail(preparation.setup)
             elif preparation.baseline is not None and not preparation.baseline.succeeded:
-                failure_detail = _command_failure_detail(preparation.baseline)
+                failure_detail = command_failure_detail(preparation.baseline)
             else:
                 failure_detail = None
             if details and failure_detail:
@@ -3714,28 +3704,23 @@ class AgentLifecycle:
                         note_ev = Evidence.absent()
                 else:
                     try:
-                        validation = _validate_handoff_note(
-                            note_commit,
-                            commits if commits_read_ok else (),
+                        validation = validate_handoff_note_for_attempt(
+                            self._workspace,
+                            prepared,
                             claim.issue.number,
-                            self._workspace.working_directory,
-                            prepared.base_revision,
-                            note_commit_revisions=_this_attempt_note_commit_revisions(
-                                self._workspace,
-                                prepared,
-                                claim.issue.number,
-                                checkpoint.started_at,
-                            ),
+                            checkpoint.started_at,
+                            commits if commits_read_ok else (),
+                            note_commit=note_commit,
                         )
                     except Exception as error:
                         note_ev = Evidence.unreadable(_exception_detail(error))
                     else:
-                        _emit_handoff_note_events(
+                        emit_handoff_note_events(
                             self._event_log, claim.issue.number, validation
                         )
                         if validation.valid:
                             try:
-                                details = _read_handoff_note(
+                                details = read_handoff_note(
                                     self._workspace.working_directory,
                                     claim.issue.number,
                                 )
@@ -4506,7 +4491,7 @@ class AgentLifecycle:
         standing = self._auto_continuation_status_line(claim, checkpoint)
         reason: str | None = None
         if isinstance(note_text, str) and note_text:
-            candidate = _parse_handoff_note_fields(note_text).get("reason")
+            candidate = parse_handoff_note_fields(note_text).get("reason")
             if isinstance(candidate, str) and candidate.strip():
                 reason = candidate.strip()
         return standing, reason
@@ -6304,34 +6289,25 @@ class AgentLifecycle:
         except Exception as error:
             return False, f"the branch state could not be read ({_exception_detail(error)})"
         try:
-            validation = _validate_handoff_note(
-                self._workspace.handoff_note_commit(
-                    prepared, issue_number, attempt_id=attempt_id
-                ),
-                commits,
-                issue_number,
-                working_directory,
-                prepared.base_revision,
-                note_commit_revisions=_this_attempt_note_commit_revisions(
-                    self._workspace, prepared, issue_number, attempt_id
-                ),
+            validation = validate_handoff_note_for_attempt(
+                self._workspace, prepared, issue_number, attempt_id, commits
             )
         except Exception as error:
             return False, f"the handoff note could not be validated ({_exception_detail(error)})"
-        _emit_handoff_note_events(self._event_log, issue_number, validation)
+        emit_handoff_note_events(self._event_log, issue_number, validation)
         if not validation.valid:
             return False, validation.reason
         try:
-            text = _read_handoff_note(working_directory, issue_number)
+            text = read_handoff_note(working_directory, issue_number)
         except Exception as error:
             return False, f"the handoff note could not be read ({_exception_detail(error)})"
         text = text if isinstance(text, str) else ""
-        if not _is_operator_request_note(text):
-            fields = _parse_handoff_note_fields(text)
+        if not is_operator_request_note(text):
+            fields = parse_handoff_note_fields(text)
             return (
                 False,
                 f"the note cites reason {fields.get('reason')!r} instead of"
-                f" `{_OPERATOR_HANDOFF_REASON}`",
+                f" `{OPERATOR_HANDOFF_REASON}`",
             )
         return True, "valid"
 
@@ -8767,7 +8743,7 @@ def _check_failure_step(result: object) -> tuple[str | None, int | None]:
     The first command with a non-zero exit wins (a timeout leaves its
     command with ``exit_code None``, which also sorts as failed); when
     every command exited cleanly the last one is blamed instead, mirroring
-    :func:`completion._select_failed_command`. ``(None, None)`` means no
+    :func:`completion.select_failed_command`. ``(None, None)`` means no
     command ran.
     """
 

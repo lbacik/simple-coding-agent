@@ -16,9 +16,9 @@ import subprocess as _subprocess
 from pathlib import Path
 
 from simple_coding_agent.git_workspace import AttemptCommit
-from simple_coding_agent.lifecycle import (
-    _emit_handoff_note_events,
-    _validate_handoff_note,
+from simple_coding_agent.handoff_note import (
+    emit_handoff_note_events,
+    validate_handoff_note,
 )
 
 ISSUE_NUMBER = 164
@@ -75,7 +75,7 @@ def _commit_note(repo: Path) -> str:
 
 
 def _validate(repo: Path, base: str, work: str, note: str):
-    return _validate_handoff_note(
+    return validate_handoff_note(
         AttemptCommit(revision=note, subject=f"Handoff note: issue #{ISSUE_NUMBER}"),
         [
             AttemptCommit(revision=note, subject="Handoff note"),
@@ -226,7 +226,7 @@ def test_stale_commit_resolving_to_real_commit_is_rejected(tmp_path: Path) -> No
     _write_note(repo, last_work_commit=work)
     note = _commit_note(repo)
 
-    validation = _validate_handoff_note(
+    validation = validate_handoff_note(
         AttemptCommit(revision=note, subject=f"Handoff note: issue #{ISSUE_NUMBER}"),
         [
             AttemptCommit(revision=note, subject="Handoff note"),
@@ -320,7 +320,7 @@ def test_mistyped_note_emits_mistyped_event(tmp_path: Path) -> None:
     recorder = _EventRecorder()
 
     validation = _validate(repo, base, work, note)
-    _emit_handoff_note_events(recorder, ISSUE_NUMBER, validation)
+    emit_handoff_note_events(recorder, ISSUE_NUMBER, validation)
 
     assert recorder.events == [
         (
@@ -341,7 +341,7 @@ def test_stale_note_emits_only_rejected_event(tmp_path: Path) -> None:
     recorder = _EventRecorder()
 
     validation = _validate(repo, base, work, note)
-    _emit_handoff_note_events(recorder, ISSUE_NUMBER, validation)
+    emit_handoff_note_events(recorder, ISSUE_NUMBER, validation)
 
     assert [event for event, _, _, _ in recorder.events] == ["handoff_note_rejected"]
 
@@ -352,7 +352,7 @@ def test_clean_note_emits_no_mistyped_event(tmp_path: Path) -> None:
     note = _commit_note(repo)
     recorder = _EventRecorder()
 
-    _emit_handoff_note_events(recorder, ISSUE_NUMBER, _validate(repo, base, work, note))
+    emit_handoff_note_events(recorder, ISSUE_NUMBER, _validate(repo, base, work, note))
 
     assert recorder.events == []
 

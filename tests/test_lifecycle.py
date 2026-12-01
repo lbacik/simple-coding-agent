@@ -1032,10 +1032,10 @@ def issue(number: int) -> TrackerIssue:
 def test_classify_handoff_reason_prefers_structured_signals_over_explanation() -> None:
     from types import SimpleNamespace
 
-    from simple_coding_agent.lifecycle import _classify_handoff_reason
+    from simple_coding_agent.handoff_note import classify_handoff_reason
 
     assert (
-        _classify_handoff_reason(
+        classify_handoff_reason(
             SimpleNamespace(
                 token_hard_ceiling_reached=True,
                 stop_reason="max_turns_exceeded",
@@ -1046,7 +1046,7 @@ def test_classify_handoff_reason_prefers_structured_signals_over_explanation() -
         == "token_hard_ceiling"
     )
     assert (
-        _classify_handoff_reason(
+        classify_handoff_reason(
             SimpleNamespace(
                 token_hard_ceiling_reached=False,
                 stop_reason="tool_use",
@@ -1057,7 +1057,7 @@ def test_classify_handoff_reason_prefers_structured_signals_over_explanation() -
         == "cost_hard_limit"
     )
     assert (
-        _classify_handoff_reason(
+        classify_handoff_reason(
             SimpleNamespace(
                 stop_reason="max_budget_usd_exceeded",
                 terminal_reason=None,
@@ -1067,7 +1067,7 @@ def test_classify_handoff_reason_prefers_structured_signals_over_explanation() -
         == "cost_hard_limit"
     )
     assert (
-        _classify_handoff_reason(
+        classify_handoff_reason(
             SimpleNamespace(
                 stop_reason="max_turns_exceeded",
                 terminal_reason="max_turns",
@@ -1077,7 +1077,7 @@ def test_classify_handoff_reason_prefers_structured_signals_over_explanation() -
         == "turn_limit"
     )
     assert (
-        _classify_handoff_reason(
+        classify_handoff_reason(
             SimpleNamespace(stop_reason="timeout", terminal_reason=None, explanation="")
         )
         == "time_limit"
