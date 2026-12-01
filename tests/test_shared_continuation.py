@@ -500,82 +500,6 @@ class _HoldGitHub:
         return self._ref
 
 
-def test_shared_hold_skipped_without_the_seam(tmp_path: Path) -> None:
-    lifecycle = _hold_lifecycle(tmp_path, object())
-    assert (
-        lifecycle._recovery_shared_hold(24, A1, AttemptOutcome.HANDOFF) is None
-    )
-
-
-def test_shared_hold_absent_record_proceeds(tmp_path: Path) -> None:
-    lifecycle = _hold_lifecycle(tmp_path, _HoldGitHub(None))
-    assert (
-        lifecycle._recovery_shared_hold(24, A1, AttemptOutcome.HANDOFF) is None
-    )
-
-
-def test_shared_hold_ambiguous_read_retains(tmp_path: Path) -> None:
-    lifecycle = _hold_lifecycle(tmp_path, _HoldGitHub(error=OSError("down")))
-    assert (
-        lifecycle._recovery_shared_hold(24, A1, AttemptOutcome.HANDOFF) is not None
-    )
-
-
-def test_shared_hold_unreadable_record_retains(tmp_path: Path) -> None:
-    lifecycle = _hold_lifecycle(
-        tmp_path, _HoldGitHub(HandoffRecordRef(comment_id="c1", body="broken"))
-    )
-    assert (
-        lifecycle._recovery_shared_hold(24, A1, AttemptOutcome.HANDOFF) is not None
-    )
-
-
-def test_shared_hold_newer_remote_record_retains(tmp_path: Path) -> None:
-    lifecycle = _hold_lifecycle(
-        tmp_path,
-        _HoldGitHub(HandoffRecordRef(comment_id="c1", body=shared_body(A2, 2))),
-    )
-    assert lifecycle._recovery_shared_hold(24, A1, AttemptOutcome.HANDOFF) is not None
-
-
-def test_shared_hold_same_attempt_non_handoff_outcome_retains(tmp_path: Path) -> None:
-    lifecycle = _hold_lifecycle(
-        tmp_path,
-        _HoldGitHub(HandoffRecordRef(comment_id="c1", body=shared_body(A1, 1))),
-    )
-    assert (
-        lifecycle._recovery_shared_hold(24, A1, AttemptOutcome.INCOMPLETE) is not None
-    )
-
-
-def test_shared_hold_same_attempt_handoff_proceeds(tmp_path: Path) -> None:
-    lifecycle = _hold_lifecycle(
-        tmp_path,
-        _HoldGitHub(HandoffRecordRef(comment_id="c1", body=shared_body(A1, 1))),
-    )
-    assert lifecycle._recovery_shared_hold(24, A1, AttemptOutcome.HANDOFF) is None
-
-
-def test_shared_hold_older_remote_record_proceeds(tmp_path: Path) -> None:
-    lifecycle = _hold_lifecycle(
-        tmp_path,
-        _HoldGitHub(HandoffRecordRef(comment_id="c1", body=shared_body(A1, 1))),
-    )
-    assert lifecycle._recovery_shared_hold(24, A2, AttemptOutcome.HANDOFF) is None
-
-
-def test_shared_hold_wrong_issue_or_repo_retains(tmp_path: Path) -> None:
-    lifecycle = _hold_lifecycle(
-        tmp_path,
-        _HoldGitHub(
-            HandoffRecordRef(
-                comment_id="c1", body=shared_body(A1, 1, issue_number=25)
-            )
-        ),
-    )
-    assert lifecycle._recovery_shared_hold(24, A1, AttemptOutcome.HANDOFF) is not None
-
-
 # ---------------------------------------------------------------------------
 # lifecycle: recovery retry confirms a handoff from the shared record alone
 # ---------------------------------------------------------------------------
@@ -742,18 +666,6 @@ def test_handoff_used_prefers_the_stored_intent(tmp_path: Path) -> None:
         requeue_source = REQUEUE_SOURCE_AUTOMATIC
 
     assert lifecycle._handoff_continuation_used(claim, _Checkpoint()) == 2  # type: ignore[arg-type]
-
-
-def test_shared_hold_duplicate_records_retain(tmp_path: Path) -> None:
-    from simple_coding_agent.github_tracker import GitHubTrackerError
-
-    lifecycle = _hold_lifecycle(
-        tmp_path,
-        _HoldGitHub(error=GitHubTrackerError("more than one shared handoff comment")),
-    )
-    assert (
-        lifecycle._recovery_shared_hold(24, A1, AttemptOutcome.HANDOFF) is not None
-    )
 
 
 def _shared_retry_lifecycle(tmp_path: Path, make_github, *, comment_posted: bool):

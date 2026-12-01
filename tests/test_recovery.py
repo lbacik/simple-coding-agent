@@ -1461,3 +1461,76 @@ def test_an_unknown_publication_probe_never_finalizes_or_releases_the_hold(
     assert publisher.requests == []
     assert AttemptStateStore(tmp_path).read() == checkpoint
     assert AttemptCompletionStore(tmp_path).read_all() == {}
+
+
+def _release_outcome_via(root: Path, phase: AttemptPhase, *, commits: int,
+                         final_check_started: bool = False):
+    """Run ``recovery release`` on one retained attempt and return its outcome."""
+
+    lifecycle, _, _, _ = _inference_lifecycle(root, commits=commits)
+    checkpoint = _retain(root, phase, final_check_started=final_check_started)
+    record = lifecycle.submit_recovery_release(
+        f"req-release-{root.name}", checkpoint.started_at, "s3://bucket/work"
+    )
+    assert record.acknowledgement is CommandAcknowledgement.COMPLETED, record.detail
+    stored = AttemptCompletionStore(root).read_all()[checkpoint.started_at]
+    return stored.outcome
+
+
+@pytest.mark.parametrize(
+    ("phase", "commits", "final_check_started"),
+    [
+        (AttemptPhase.MODEL_RUNNING, 1, False),
+        (AttemptPhase.MODEL_RUNNING, 0, False),
+        (AttemptPhase.CLAIMED, 0, False),
+        (AttemptPhase.SETUP, 0, False),
+        (AttemptPhase.PUSHING, 1, False),
+        (AttemptPhase.PUBLISHING, 0, False),
+    ],
+)
+def test_startup_retry_and_release_share_the_same_retained_evidence(
+    tmp_path: Path, phase: AttemptPhase, commits: int, final_check_started: bool
+) -> None:
+    """Caller parity including release: same evidence, same inference.
+
+    Startup and retry publish the same request; release records the same
+    outcome except for its intended differences (it never claims a
+    successful handoff/completion and it stays best-effort when the final
+    check was interrupted).
+    """
+
+    startup, _, _ = _infer_via(
+        "startup", tmp_path / "startup", phase,
+        commits=commits, final_check_started=final_check_started,
+    )
+    retry, _, _ = _infer_via(
+        "retry", tmp_path / "retry", phase,
+        commits=commits, final_check_started=final_check_started,
+    )
+    release_outcome = _release_outcome_via(
+        tmp_path / "release", phase,
+        commits=commits, final_check_started=final_check_started,
+    )
+
+    assert startup.requests, "startup published nothing"
+    assert retry.requests, "retry published nothing"
+    for field in ("decision", "details", "note_commit_sha"):
+        assert getattr(retry.requests[0], field) == getattr(startup.requests[0], field)
+
+    retry_outcome = retry.requests[0].decision.outcome
+    retry_eligible = retry.requests[0].decision.publication_eligible
+    if retry_outcome is None and retry_eligible:
+        # Intended difference: release never reports an unpublished branch
+        # as a success; it secures the work as incomplete/infra instead.
+        assert release_outcome in (
+            AttemptOutcome.INCOMPLETE,
+            AttemptOutcome.INFRASTRUCTURE_ERROR,
+        )
+    elif final_check_started:
+        # Intended difference: retry blames the interrupted final check
+        # while release stays best-effort and secures the work as incomplete.
+        assert retry_outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
+        assert release_outcome is AttemptOutcome.INCOMPLETE
+    else:
+        assert release_outcome is retry_outcome
+

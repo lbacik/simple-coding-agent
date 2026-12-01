@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Container, Iterable, Mapping
 from dataclasses import dataclass
+from typing import Generic, TypeVar
 import re
 
 from simple_coding_agent.attempt_state import AttemptPhase
@@ -1532,6 +1533,265 @@ def infer_shared_hold(evidence: SharedRecordEvidence) -> str | None:
             " outcome and requires operator repair."
         )
     return None
+
+
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class Evidence(Generic[T]):
+    """One typed input to retained-attempt inference.
+
+    ``kind`` is ``present`` (``value`` holds the read), ``absent`` (the
+    read succeeded and found nothing), ``unreadable`` (the read failed;
+    ``error`` names it), or ``not_requested`` (the caller intentionally
+    skipped the read). Callers express their intended differences in the
+    kind instead of threading flags through inference.
+    """
+
+    kind: str
+    value: T | None = None
+    error: str | None = None
+
+    @classmethod
+    def present(cls, value: T) -> Evidence[T]:
+        return cls(kind="present", value=value)
+
+    @classmethod
+    def absent(cls) -> Evidence[T]:
+        return cls(kind="absent")
+
+    @classmethod
+    def unreadable(cls, error: str) -> Evidence[T]:
+        return cls(kind="unreadable", error=error)
+
+    @classmethod
+    def not_requested(cls) -> Evidence[T]:
+        return cls(kind="not_requested")
+
+
+@dataclass(frozen=True)
+class RetainedEvidence:
+    """One shared input to retained-attempt inference.
+
+    Startup reconciliation, ``recovery retry``, and ``recovery release``
+    all read the same evidence shape. Intentional caller differences are
+    data: startup marks commits not-requested before model execution,
+    retry and startup mark unprobed remote state not-requested, and a
+    failed read is unreadable (retry holds; release stays best-effort).
+    """
+
+    phase: AttemptPhase
+    commits: Evidence[bool]
+    final_check: Evidence[bool]
+    note: Evidence[HandoffNoteEvidence]
+    recorded: Evidence[tuple[AttemptOutcome, str | None]]
+    conflict: Evidence[ConflictEvidence]
+    shared: Evidence[SharedRecordEvidence]
+    is_conflict_attempt: bool = False
+
+
+@dataclass(frozen=True)
+class RecoveryDecision:
+    """One shared decision for a retained attempt.
+
+    ``retry`` is the republication to attempt (steered toward a recorded
+    verdict when one exists); ``release`` is the outcome release records
+    (the recorded verdict when one exists, else the workspace inference);
+    ``hold`` is the safe-to-retry signal (``None`` when retry may proceed).
+    """
+
+    retry: RetryInference
+    release: ReleaseInference
+    hold: str | None
+
+
+def _recovery_decided_outcome(decision: CompletionDecision) -> AttemptOutcome | None:
+    """The outcome a publication decision aims at (``complete`` when eligible)."""
+
+    if decision.outcome is not None:
+        return decision.outcome
+    if decision.publication_eligible:
+        return AttemptOutcome.COMPLETE
+    return None
+
+
+def _recovery_steer_for_recorded_verdict(
+    outcome: AttemptOutcome,
+    reason: str | None,
+    inferred: CompletionDecision,
+    details: str,
+    note_sha: str | None,
+    has_commits: bool,
+) -> tuple[CompletionDecision, str, str | None] | None:
+    """Steer republication toward the recorded verdict, or ``None`` when unsafe."""
+
+    if _recovery_decided_outcome(inferred) is outcome:
+        return (inferred, details, note_sha)
+    if outcome in (AttemptOutcome.HANDOFF, AttemptOutcome.COMPLETE):
+        return None
+    text = reason or (
+        f"Republishing the verdict {outcome.value} recorded at publication."
+    )
+    path = (
+        PublicationPath.PARTIAL
+        if outcome is AttemptOutcome.INCOMPLETE and has_commits
+        else PublicationPath.NONE
+    )
+    return (CompletionDecision(outcome, False, path, (text,)), text, None)
+
+
+def _recorded_release_reason(
+    outcome: AttemptOutcome, reason: str | None, phase: AttemptPhase
+) -> str:
+    """The release reason naming a recorded verdict (ADR 0010)."""
+
+    return (
+        f"Publication recorded the verdict {outcome.value}"
+        + (f" ({reason})" if reason else "")
+        + ", but finalization never reached its completion boundary"
+        f" (phase {phase.value}); the operator secured the"
+        " retained work and released the attempt with the recorded"
+        " verdict."
+    )
+
+
+def infer_retained_attempt(evidence: RetainedEvidence) -> RecoveryDecision:
+    """Infer the shared retained-attempt decision.
+
+    Pure: every workspace/archive/remote read is already reflected in
+    ``evidence``. Reason strings and outcome semantics match the
+    retry/release tables byte-for-byte; recorded-verdict precedence,
+    evidence-read holds, and the pre-retry guards are part of the table.
+    """
+
+    hold: str | None = None
+    if evidence.commits.kind == "unreadable":
+        detail = evidence.commits.error or "unknown error"
+        hold = (
+            "local evidence is missing or invalid"
+            f" ({detail}); the retry must not replay"
+            " a side effect it cannot verify."
+        )
+        has_commits = False
+    elif evidence.commits.kind == "present":
+        has_commits = bool(evidence.commits.value)
+    else:
+        has_commits = False
+    if evidence.final_check.kind == "unreadable":
+        if hold is None:
+            detail = evidence.final_check.error or "unknown error"
+            hold = (
+                "local evidence is missing or invalid"
+                f" ({detail}); the retry must not replay"
+                " a side effect it cannot verify."
+            )
+        final_interrupted = False
+    elif evidence.final_check.kind == "present":
+        final_interrupted = bool(evidence.final_check.value)
+    else:
+        final_interrupted = False
+    if evidence.note.kind == "unreadable":
+        if hold is None:
+            detail = evidence.note.error or "unknown error"
+            hold = (
+                "local evidence is missing or invalid"
+                f" ({detail}); the retry must not replay"
+                " a side effect it cannot verify."
+            )
+        note_value: HandoffNoteEvidence | None = None
+    elif evidence.note.kind == "present":
+        note_value = evidence.note.value
+    else:
+        note_value = None
+    base_retry = infer_retry_decision(
+        RetryEvidence(
+            phase=evidence.phase,
+            has_commits=has_commits,
+            final_check_interrupted=final_interrupted,
+            note=note_value,
+        )
+    )
+    note_valid = bool(note_value is not None and note_value.valid)
+    base_release = infer_release_outcome(
+        ReleaseEvidence(
+            phase=evidence.phase,
+            has_commits=has_commits,
+            note_valid=note_valid,
+        )
+    )
+    effective_retry = base_retry
+    effective_release = base_release
+    recorded_value: tuple[AttemptOutcome, str | None] | None = None
+    if evidence.recorded.kind == "present":
+        recorded_value = evidence.recorded.value
+    if recorded_value is not None:
+        rec_outcome, rec_reason = recorded_value
+        effective_release = ReleaseInference(
+            outcome=rec_outcome,
+            reason=_recorded_release_reason(rec_outcome, rec_reason, evidence.phase),
+        )
+        if (
+            evidence.is_conflict_attempt
+            and rec_outcome is not AttemptOutcome.INFRASTRUCTURE_ERROR
+        ):
+            if hold is None:
+                hold = (
+                    f"the recorded verdict {rec_outcome.value} cannot be safely"
+                    " republished: a retained conflict attempt republishes"
+                    " only as an infrastructure error"
+                )
+        else:
+            steered = _recovery_steer_for_recorded_verdict(
+                rec_outcome,
+                rec_reason,
+                base_retry.decision,
+                base_retry.details,
+                base_retry.note_sha,
+                base_retry.has_commits,
+            )
+            if steered is None:
+                if hold is None:
+                    hold = (
+                        f"the recorded verdict {rec_outcome.value} cannot be safely"
+                        " republished from the retained workspace; the verdict"
+                        " is never recomputed"
+                    )
+            else:
+                effective_retry = RetryInference(
+                    decision=steered[0],
+                    details=steered[1],
+                    note_sha=steered[2],
+                    has_commits=base_retry.has_commits,
+                    advance_to_pushing=base_retry.advance_to_pushing,
+                )
+    conflict_hold: str | None = None
+    if evidence.conflict.kind == "present" and evidence.conflict.value is not None:
+        conflict_hold = infer_conflict_reason(evidence.conflict.value)
+    elif evidence.conflict.kind == "unreadable":
+        detail = evidence.conflict.error or "unknown error"
+        conflict_hold = (
+            "remote issue state is ambiguous"
+            f" ({detail}); the retry must not replay"
+            " a side effect it cannot verify."
+        )
+    if hold is None and conflict_hold is not None:
+        hold = conflict_hold
+    shared_hold: str | None = None
+    if evidence.shared.kind == "present" and evidence.shared.value is not None:
+        shared_hold = infer_shared_hold(evidence.shared.value)
+    elif evidence.shared.kind == "unreadable":
+        detail = evidence.shared.error or "unknown error"
+        shared_hold = (
+            "shared handoff record is ambiguous"
+            f" ({detail}); the retry must not replay"
+            " a side effect it cannot verify."
+        )
+    if hold is None and shared_hold is not None:
+        hold = shared_hold
+    return RecoveryDecision(
+        retry=effective_retry, release=effective_release, hold=hold
+    )
 
 
 def publication_progress(

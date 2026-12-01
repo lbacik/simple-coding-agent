@@ -221,18 +221,16 @@ from simple_coding_agent.recovery import (
     REQUEUE_SOURCE_CONFLICT,
     REQUEUE_SOURCE_HUMAN,
     ConflictEvidence,
+    Evidence,
     HandoffNoteEvidence,
-    ReleaseEvidence,
-    RetryEvidence,
+    RecoveryDecision,
+    RetainedEvidence,
     SharedRecordEvidence,
     attempt_marker,
     dirty_tree_snapshot,
     filter_prompt_comments,
     final_check_interrupted,
-    infer_conflict_reason,
-    infer_release_outcome,
-    infer_retry_decision,
-    infer_shared_hold,
+    infer_retained_attempt,
     publication_progress,
     requeue_source_for_labels,
     retained_snapshot,
@@ -3291,12 +3289,6 @@ class AgentLifecycle:
                 " Worker's claim on it is gone; retry cannot publish without"
                 f" the claim; the hold remains. {hold_suffix}"
             )
-        conflict = self._recovery_conflict_reason(claim, checkpoint)
-        if conflict is not None:
-            return False, (
-                f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" {conflict} The hold remains. {hold_suffix}"
-            )
         try:
             self._workspace.prepare_for_profile_read()
             profile = self._profile_loader(self._workspace.working_directory)
@@ -3325,8 +3317,8 @@ class AgentLifecycle:
                 f" {hold_suffix}"
             )
         try:
-            decision, details, note_sha, has_commits = self._infer_retry_decision(
-                checkpoint, claim, prepared, at_startup=False
+            retained = self._infer_retained_decision(
+                checkpoint, claim, prepared, caller="retry"
             )
         except Exception as error:
             return False, (
@@ -3334,30 +3326,18 @@ class AgentLifecycle:
                 f" local evidence is missing or invalid"
                 f" ({_exception_detail(error)}); the hold remains. {hold_suffix}"
             )
-        # A verdict recorded at publication is never recomputed (ADR 0010):
-        # the republication aims at it, and inference only fills in the
-        # publication details when it already agrees.
-        recorded = _recorded_verdict(checkpoint)
-        if recorded is not None:
-            steered = _decision_for_recorded_verdict(
-                recorded[0], recorded[1], decision, details, note_sha, has_commits
-            )
-            if steered is None:
-                return False, (
-                    f"recovery retry for attempt {attempt_id} not fulfilled:"
-                    f" the recorded verdict {recorded[0].value} cannot be safely"
-                    " republished from the retained workspace; the verdict is"
-                    f" never recomputed, so the hold remains. {hold_suffix}"
-                )
-            decision, details, note_sha = steered
-        shared_hold = self._recovery_shared_hold(
-            claim.issue.number, attempt_id, decision.outcome
-        )
-        if shared_hold is not None:
+        if retained.hold is not None:
             return False, (
                 f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" {shared_hold} the hold remains. {hold_suffix}"
+                f" {retained.hold} the hold remains. {hold_suffix}"
             )
+        # A verdict recorded at publication is never recomputed (ADR 0010):
+        # the shared decision already steers toward it.
+        recorded = _recorded_verdict(checkpoint)
+        decision = retained.retry.decision
+        details = retained.retry.details
+        note_sha = retained.retry.note_sha
+        has_commits = retained.retry.has_commits
         try:
             handoff_standing, handoff_reason = self._handoff_notification_fields(
                 claim, checkpoint, details, decision.outcome
@@ -3571,23 +3551,15 @@ class AgentLifecycle:
                 f" the workspace cannot be safely prepared"
                 f" ({_exception_detail(error)}); no work was discarded."
             )
+        # Publication already decided the verdict (ADR 0010): the shared
+        # decision keeps it instead of inferring one from the workspace.
+        # Release stays best-effort and ignores the retry hold.
+        retained = self._infer_retained_decision(
+            checkpoint, claim, prepared, caller="release"
+        )
         recorded = _recorded_verdict(checkpoint)
-        if recorded is not None:
-            # Publication already decided the verdict (ADR 0010): the
-            # release keeps it instead of inferring one from the workspace.
-            actual_outcome, recorded_reason = recorded
-            failure_reason = (
-                f"Publication recorded the verdict {actual_outcome.value}"
-                + (f" ({recorded_reason})" if recorded_reason else "")
-                + ", but finalization never reached its completion boundary"
-                f" (phase {checkpoint.phase.value}); the operator secured the"
-                " retained work and released the attempt with the recorded"
-                " verdict."
-            )
-        else:
-            actual_outcome, failure_reason = self._infer_release_outcome(
-                checkpoint, claim, prepared
-            )
+        actual_outcome = retained.release.outcome
+        failure_reason = retained.release.reason
         branch = prepared.branch
         marker = attempt_marker(attempt_id)
         source = _claim_time_requeue_source(claim, checkpoint)
@@ -3637,123 +3609,307 @@ class AgentLifecycle:
             f" retained work secured at {saved_at}; the hold is cleared"
         )
 
-    def _collect_retry_evidence(
+    def _collect_retained_evidence(
         self,
         checkpoint: AttemptCheckpoint,
         claim: Claim,
         prepared: PreparedAttempt,
         *,
-        at_startup: bool,
-    ) -> RetryEvidence:
-        """Gather workspace evidence for retained-attempt retry inference.
+        caller: str,
+    ) -> RetainedEvidence:
+        """Gather one shared retained-attempt evidence record.
 
-        Impure (workspace, archive, and handoff-note reads); the pure
-        decision lives in :func:`recovery.infer_retry_decision`. Emits the
-        handoff-note validation events so startup reconciliation and
-        recovery retry observe the same validation.
-
-        Startup reconciliation never read commits for an attempt that did
-        not reach model execution (it reports no commits there), while
-        ``recovery retry`` always did; ``at_startup`` keeps that
-        difference.
+        Impure (workspace, archive, tracker, and remote-record reads); the
+        pure decision lives in :func:`recovery.infer_retained_attempt`.
+        Emits handoff-note validation events so startup, retry, and
+        release observe the same validation. Intentional caller differences
+        are data: startup marks commits not-requested before model
+        execution, retry probes remote state while startup and release mark
+        it not-requested, and a failed read is unreadable (retry holds;
+        release stays best-effort).
         """
 
         phase = checkpoint.phase
+        is_conflict = _is_conflict_attempt(checkpoint)
+        recorded = _recorded_verdict(checkpoint)
+        if recorded is not None:
+            recorded_ev: Evidence[tuple[AttemptOutcome, str | None]] = (
+                Evidence.present((recorded[0], recorded[1]))
+            )
+        else:
+            recorded_ev = Evidence.absent()
         reached_model = phase in (
             AttemptPhase.MODEL_RUNNING,
             AttemptPhase.PUSHING,
             AttemptPhase.PUBLISHING,
         )
-        if at_startup and not reached_model:
-            return RetryEvidence(phase=phase, has_commits=False)
-        commits = self._workspace.commits_added(prepared)
-        has_commits = bool(commits)
-        if phase is AttemptPhase.MODEL_RUNNING:
-            # The archive is read only when it can change the inference.
-            archive = (
-                self._archive_for(claim.issue.number, checkpoint.started_at)
-                if has_commits
-                else None
-            )
-            return RetryEvidence(
-                phase=phase,
-                has_commits=has_commits,
-                final_check_interrupted=final_check_interrupted(
-                    archive.read_attempt() if archive is not None else None
-                ),
-            )
-        if not reached_model:
-            return RetryEvidence(phase=phase, has_commits=has_commits)
-        note_commit = self._workspace.handoff_note_commit(
-            prepared, claim.issue.number, attempt_id=checkpoint.started_at
-        )
-        if note_commit is None:
-            return RetryEvidence(phase=phase, has_commits=has_commits)
-        validation = _validate_handoff_note(
-            note_commit,
-            commits,
-            claim.issue.number,
-            self._workspace.working_directory,
-            prepared.base_revision,
-            note_commit_revisions=_this_attempt_note_commit_revisions(
-                self._workspace,
-                prepared,
-                claim.issue.number,
-                checkpoint.started_at,
-            ),
-        )
-        _emit_handoff_note_events(self._event_log, claim.issue.number, validation)
-        if validation.valid:
-            note = HandoffNoteEvidence(
-                revision=note_commit.revision,
-                valid=True,
-                details=_read_handoff_note(
-                    self._workspace.working_directory, claim.issue.number
-                ),
-            )
+        # Commits: startup skips the read before model execution.
+        if caller == "startup" and not reached_model:
+            commits_ev: Evidence[bool] = Evidence.not_requested()
+            commits: tuple[object, ...] = ()
+            commits_read_ok = False
         else:
-            note = HandoffNoteEvidence(
-                revision=note_commit.revision, valid=False, reason=validation.reason
-            )
-        return RetryEvidence(phase=phase, has_commits=has_commits, note=note)
+            try:
+                commits = self._workspace.commits_added(prepared)
+            except Exception as error:
+                commits_ev = Evidence.unreadable(_exception_detail(error))
+                commits = ()
+                commits_read_ok = False
+            else:
+                commits_ev = Evidence.present(bool(commits))
+                commits_read_ok = True
+        # Final check: only retry/startup in MODEL_RUNNING with commits.
+        if caller == "release" or phase is not AttemptPhase.MODEL_RUNNING:
+            final_ev: Evidence[bool] = Evidence.not_requested()
+        elif commits_ev.kind == "present" and bool(commits_ev.value):
+            try:
+                archive = self._archive_for(
+                    claim.issue.number, checkpoint.started_at
+                )
+                record = archive.read_attempt() if archive is not None else None
+            except Exception as error:
+                final_ev = Evidence.unreadable(_exception_detail(error))
+            else:
+                final_ev = Evidence.present(
+                    bool(final_check_interrupted(record))
+                )
+        else:
+            if commits_ev.kind == "unreadable":
+                final_ev = Evidence.not_requested()
+            else:
+                final_ev = Evidence.not_requested()
+        # Handoff note: retry/startup only in PUSHING/PUBLISHING; release
+        # stays best-effort and attempts the read whenever possible.
+        wants_note = (
+            phase in (AttemptPhase.PUSHING, AttemptPhase.PUBLISHING)
+            if caller in ("startup", "retry")
+            else True
+        )
+        if not wants_note:
+            note_ev: Evidence[HandoffNoteEvidence] = Evidence.not_requested()
+        else:
+            try:
+                note_commit = self._workspace.handoff_note_commit(
+                    prepared, claim.issue.number, attempt_id=checkpoint.started_at
+                )
+            except Exception as error:
+                note_ev = Evidence.unreadable(_exception_detail(error))
+            else:
+                if note_commit is None:
+                    if caller == "release":
+                        # Best-effort: no commit reads as absent.
+                        note_ev = Evidence.absent()
+                    else:
+                        note_ev = Evidence.absent()
+                else:
+                    try:
+                        validation = _validate_handoff_note(
+                            note_commit,
+                            commits if commits_read_ok else (),
+                            claim.issue.number,
+                            self._workspace.working_directory,
+                            prepared.base_revision,
+                            note_commit_revisions=_this_attempt_note_commit_revisions(
+                                self._workspace,
+                                prepared,
+                                claim.issue.number,
+                                checkpoint.started_at,
+                            ),
+                        )
+                    except Exception as error:
+                        note_ev = Evidence.unreadable(_exception_detail(error))
+                    else:
+                        _emit_handoff_note_events(
+                            self._event_log, claim.issue.number, validation
+                        )
+                        if validation.valid:
+                            try:
+                                details = _read_handoff_note(
+                                    self._workspace.working_directory,
+                                    claim.issue.number,
+                                )
+                            except Exception as error:
+                                note_ev = Evidence.unreadable(
+                                    _exception_detail(error)
+                                )
+                            else:
+                                note_ev = Evidence.present(
+                                    HandoffNoteEvidence(
+                                        revision=note_commit.revision,
+                                        valid=True,
+                                        details=details,
+                                    )
+                                )
+                        else:
+                            note_ev = Evidence.present(
+                                HandoffNoteEvidence(
+                                    revision=note_commit.revision,
+                                    valid=False,
+                                    reason=validation.reason,
+                                )
+                            )
+        # Conflict probe: only retry probes; startup/release skip.
+        if caller != "retry":
+            conflict_ev: Evidence[ConflictEvidence] = Evidence.not_requested()
+        else:
+            try:
+                fresh = self._tracker.fetch_issue(checkpoint.issue_number)
+            except Exception as error:
+                conflict_ev = Evidence.present(
+                    ConflictEvidence(
+                        issue_number=checkpoint.issue_number,
+                        fetch_error=_exception_detail(error),
+                    )
+                )
+            else:
+                if fresh is None:
+                    conflict_ev = Evidence.present(
+                        ConflictEvidence(
+                            issue_number=checkpoint.issue_number, missing=True
+                        )
+                    )
+                else:
+                    try:
+                        self_assigned = bool(
+                            self._tracker.is_self_assigned(fresh)
+                        )
+                    except Exception as error:
+                        conflict_ev = Evidence.present(
+                            ConflictEvidence(
+                                issue_number=checkpoint.issue_number,
+                                assignment_error=_exception_detail(error),
+                            )
+                        )
+                    else:
+                        if not self_assigned:
+                            holders = tuple(
+                                getattr(fresh, "assignee_logins", ()) or ()
+                            )
+                            marker_detail = _foreign_marker_detail(
+                                getattr(self._tracker, "worker_id", ""), fresh
+                            )
+                            conflict_ev = Evidence.present(
+                                ConflictEvidence(
+                                    issue_number=checkpoint.issue_number,
+                                    self_assigned=False,
+                                    holders=holders,
+                                    foreign_marker=marker_detail,
+                                )
+                            )
+                        else:
+                            conflict_ev = Evidence.present(
+                                ConflictEvidence(
+                                    issue_number=checkpoint.issue_number,
+                                    self_assigned=True,
+                                )
+                            )
+        # Shared record probe: only retry probes; seam absence skips.
+        if caller != "retry":
+            shared_ev: Evidence[SharedRecordEvidence] = Evidence.not_requested()
+        else:
+            seam = self._shared_record_seam()
+            if seam is None:
+                shared_ev = Evidence.not_requested()
+            else:
+                github, repository = seam
+                find = getattr(github, "find_handoff_record", None)
+                base_issue = checkpoint.issue_number
+                base_attempt = checkpoint.started_at
+                placeholder = AttemptOutcome.HANDOFF
+                try:
+                    existing = find(repository, base_issue)
+                except Exception as error:
+                    shared_ev = Evidence.present(
+                        SharedRecordEvidence(
+                            issue_number=base_issue,
+                            attempt_id=base_attempt,
+                            repository=repository,
+                            outcome=placeholder,
+                            fetch_error=_exception_detail(error),
+                        )
+                    )
+                else:
+                    if existing is None:
+                        shared_ev = Evidence.present(
+                            SharedRecordEvidence(
+                                issue_number=base_issue,
+                                attempt_id=base_attempt,
+                                repository=repository,
+                                outcome=placeholder,
+                                record_missing=True,
+                            )
+                        )
+                    else:
+                        from simple_coding_agent.handoff_record import (
+                            parse_handoff_record,
+                        )
 
-    def _infer_retry_decision(
+                        parsed = parse_handoff_record(
+                            getattr(existing, "body", "") or ""
+                        )
+                        if parsed is None:
+                            shared_ev = Evidence.present(
+                                SharedRecordEvidence(
+                                    issue_number=base_issue,
+                                    attempt_id=base_attempt,
+                                    repository=repository,
+                                    outcome=placeholder,
+                                    record_unreadable=True,
+                                )
+                            )
+                        else:
+                            shared_ev = Evidence.present(
+                                SharedRecordEvidence(
+                                    issue_number=base_issue,
+                                    attempt_id=base_attempt,
+                                    repository=repository,
+                                    outcome=placeholder,
+                                    record_issue_number=parsed.issue_number,
+                                    record_repository=parsed.repository,
+                                    record_attempt_id=parsed.attempt_id,
+                                )
+                            )
+        return RetainedEvidence(
+            phase=phase,
+            commits=commits_ev,
+            final_check=final_ev,
+            note=note_ev,
+            recorded=recorded_ev,
+            conflict=conflict_ev,
+            shared=shared_ev,
+            is_conflict_attempt=is_conflict,
+        )
+
+    def _infer_retained_decision(
         self,
         checkpoint: AttemptCheckpoint,
         claim: Claim,
         prepared: PreparedAttempt,
         *,
-        at_startup: bool,
-    ) -> tuple[CompletionDecision, str, str | None, bool]:
-        """Infer the safe republication decision without invoking the model.
+        caller: str,
+    ) -> RecoveryDecision:
+        """Infer through the shared entry point and perform its effects.
 
-        Startup reconciliation and ``recovery retry`` both infer through
-        :func:`recovery.infer_retry_decision`; this method gathers the
-        evidence and performs the side effects the inference requests.
-        Each caller keeps its own effects as they were:
-
-        - startup reports an interrupted final check
-          (``final_check_interrupted``) instead of blaming model execution;
-          retry does not;
-        - the ``MODEL_RUNNING``-with-commits → ``PUSHING`` advance must
-          succeed at startup, while retry ignores a failed transition.
+        Startup, retry, and release all read the same evidence shape via
+        :func:`recovery.infer_retained_attempt`. Each caller keeps its own
+        effects: startup reports an interrupted final check and must
+        succeed the MODEL_RUNNING-to-PUSHING advance, while retry ignores
+        a failed advance.
         """
 
-        evidence = self._collect_retry_evidence(
-            checkpoint, claim, prepared, at_startup=at_startup
+        evidence = self._collect_retained_evidence(
+            checkpoint, claim, prepared, caller=caller
         )
-        inference = infer_retry_decision(evidence)
+        decision = infer_retained_attempt(evidence)
         issue_number = claim.issue.number
         if (
-            at_startup
+            caller == "startup"
             and evidence.phase is AttemptPhase.MODEL_RUNNING
-            and evidence.has_commits
-            and evidence.final_check_interrupted
+            and evidence.commits.kind == "present"
+            and bool(evidence.commits.value)
+            and evidence.final_check.kind == "present"
+            and bool(evidence.final_check.value)
         ):
-            # The previous process logged final_check_started but never
-            # finished the check (kill, crash, or container restart).
-            # Report that honestly instead of blaming model execution;
-            # the branch is retained for resume.
             self._event_log(
                 "final_check_interrupted",
                 "The final check started but never finished; the attempt process "
@@ -3761,11 +3917,11 @@ class AgentLifecycle:
                 level="ERROR",
                 issue_number=issue_number,
             )
-        if inference.advance_to_pushing:
+        if caller in ("startup", "retry") and decision.retry.advance_to_pushing:
             try:
                 self._attempt_state.transition(AttemptPhase.PUSHING)
             except AttemptStateError:
-                if at_startup:
+                if caller == "startup":
                     raise
             else:
                 self._event_log(
@@ -3774,63 +3930,7 @@ class AgentLifecycle:
                     level="INFO",
                     issue_number=issue_number,
                 )
-        return (
-            inference.decision,
-            inference.details,
-            inference.note_sha,
-            inference.has_commits,
-        )
-
-    def _infer_release_outcome(
-        self, checkpoint: AttemptCheckpoint, claim: Claim, prepared: PreparedAttempt
-    ) -> tuple[AttemptOutcome, str]:
-        """Infer the actual outcome recorded by ``recovery release``.
-
-        Delegates to :func:`recovery.infer_release_outcome`; this method
-        keeps only the workspace reads and validation-event emission.
-        """
-
-        try:
-            commits = self._workspace.commits_added(prepared)
-        except Exception:
-            commits = ()
-        try:
-            note_commit = self._workspace.handoff_note_commit(
-                prepared, claim.issue.number, attempt_id=checkpoint.started_at
-            )
-        except Exception:
-            note_commit = None
-        note_valid = False
-        if note_commit is not None:
-            try:
-                validation = _validate_handoff_note(
-                    note_commit,
-                    commits,
-                    claim.issue.number,
-                    self._workspace.working_directory,
-                    prepared.base_revision,
-                    note_commit_revisions=_this_attempt_note_commit_revisions(
-                        self._workspace,
-                        prepared,
-                        claim.issue.number,
-                        checkpoint.started_at,
-                    ),
-                )
-            except Exception:
-                validation = None
-            if validation is not None:
-                _emit_handoff_note_events(
-                    self._event_log, claim.issue.number, validation
-                )
-            note_valid = bool(validation is not None and validation.valid)
-        inference = infer_release_outcome(
-            ReleaseEvidence(
-                phase=checkpoint.phase,
-                has_commits=bool(commits),
-                note_valid=note_valid,
-            )
-        )
-        return (inference.outcome, inference.reason)
+        return decision
 
     def _confirm_release_comment(
         self, claim: Claim, marker: str, body: str, attempt_id: str, *, requeue_source: str = "human"
@@ -3891,57 +3991,6 @@ class AgentLifecycle:
             return False
         return bool(getattr(published, "comment_posted", True))
 
-    def _recovery_conflict_reason(
-        self, claim: Claim, checkpoint: AttemptCheckpoint
-    ) -> str | None:
-        """Detect conflicting assignment or label changes before a retry.
-
-        Returns a hold reason, or ``None`` when no conflict blocks the retry.
-        A fetch failure is ambiguous (the hold remains); a confidently
-        observed change by someone else (assignment or labels moved by
-        another worker or a human) is conflicting (the retry must not
-        overwrite it).
-        """
-
-        try:
-            fresh = self._tracker.fetch_issue(checkpoint.issue_number)
-        except Exception as error:
-            return infer_conflict_reason(
-                ConflictEvidence(
-                    issue_number=checkpoint.issue_number,
-                    fetch_error=_exception_detail(error),
-                )
-            )
-        if fresh is None:
-            return infer_conflict_reason(
-                ConflictEvidence(
-                    issue_number=checkpoint.issue_number, missing=True
-                )
-            )
-        try:
-            self_assigned = bool(self._tracker.is_self_assigned(fresh))
-        except Exception as error:
-            return infer_conflict_reason(
-                ConflictEvidence(
-                    issue_number=checkpoint.issue_number,
-                    assignment_error=_exception_detail(error),
-                )
-            )
-        if not self_assigned:
-            holders = tuple(getattr(fresh, "assignee_logins", ()) or ())
-            marker_detail = _foreign_marker_detail(
-                getattr(self._tracker, "worker_id", ""), fresh
-            )
-            return infer_conflict_reason(
-                ConflictEvidence(
-                    issue_number=checkpoint.issue_number,
-                    self_assigned=False,
-                    holders=holders,
-                    foreign_marker=marker_detail,
-                )
-            )
-        return None
-
     def _shared_record_seam(self) -> tuple[object, str] | None:
         """The shared-record lookup seam, or ``None`` when absent.
 
@@ -3955,50 +4004,6 @@ class AgentLifecycle:
         if not callable(getattr(github, "find_handoff_record", None)):
             return None
         return (github, repository)
-
-    def _recovery_shared_hold(
-        self, issue_number: int, attempt_id: str, outcome: AttemptOutcome
-    ) -> str | None:
-        """Detect a shared handoff record that blocks a recovery retry.
-
-        Delegates to :func:`recovery.infer_shared_hold`; this method keeps
-        only the publisher-seam fetch and the record parse. Publishers
-        without the ``find_handoff_record`` seam (older test doubles) skip
-        the check.
-        """
-
-        seam = self._shared_record_seam()
-        if seam is None:
-            return None
-        github, repository = seam
-        find = getattr(github, "find_handoff_record", None)
-        base = SharedRecordEvidence(
-            issue_number=issue_number,
-            attempt_id=attempt_id,
-            repository=repository,
-            outcome=outcome,
-        )
-        try:
-            existing = find(repository, issue_number)
-        except Exception as error:
-            return infer_shared_hold(
-                replace(base, fetch_error=_exception_detail(error))
-            )
-        if existing is None:
-            return infer_shared_hold(replace(base, record_missing=True))
-        from simple_coding_agent.handoff_record import parse_handoff_record
-
-        parsed = parse_handoff_record(getattr(existing, "body", "") or "")
-        if parsed is None:
-            return infer_shared_hold(replace(base, record_unreadable=True))
-        return infer_shared_hold(
-            replace(
-                base,
-                record_issue_number=parsed.issue_number,
-                record_repository=parsed.repository,
-                record_attempt_id=parsed.attempt_id,
-            )
-        )
 
     def _confirm_shared_handoff_for_retry(
         self, issue_number: int, attempt_id: str, note_sha: str | None = None
@@ -7043,47 +7048,44 @@ class AgentLifecycle:
                 base_branch=profile.base_branch, issue_number=claim.issue.number
             )
             self._record_claim_lease(prepared, claim.issue.number)
-            decision, details, note_commit_sha, has_commits = self._infer_retry_decision(
-                checkpoint, claim, prepared, at_startup=True
+            retained = self._infer_retained_decision(
+                checkpoint, claim, prepared, caller="startup"
             )
             publication_started_at = self._clock()
             # A verdict recorded before the restart is never recomputed (ADR
-            # 0010): republication aims at it, and when that cannot be done
-            # safely the attempt stays retained for the operator instead of
-            # finalizing with another outcome.
+            # 0010): the shared decision already steers toward it, and when
+            # that cannot be done safely the attempt stays retained.
             recorded = _recorded_verdict(checkpoint)
-            unreachable: str | None = None
-            if recorded is not None:
-                if _is_conflict_attempt(checkpoint):
-                    if recorded[0] is not AttemptOutcome.INFRASTRUCTURE_ERROR:
-                        unreachable = (
-                            "a retained conflict attempt republishes only as an"
-                            " infrastructure error"
-                        )
-                else:
-                    steered = _decision_for_recorded_verdict(
-                        recorded[0], recorded[1], decision, details,
-                        note_commit_sha, has_commits,
+            decision = retained.retry.decision
+            details = retained.retry.details
+            note_commit_sha = retained.retry.note_sha
+            has_commits = retained.retry.has_commits
+            unreachable: str | None = retained.hold
+            if retained.hold is not None:
+                if recorded is not None:
+                    outcome = recorded[0]
+                    comment_posted = False
+                    retain_branch = True
+                    self._event_log(
+                        "recorded_verdict_held",
+                        f"the verdict {recorded[0].value} recorded before the restart"
+                        f" was not republished: {unreachable}; the attempt stays"
+                        " retained for `recovery retry` or `recovery release`.",
+                        level="WARNING",
+                        issue_number=claim.issue.number,
                     )
-                    if steered is None:
-                        unreachable = (
-                            "the retained workspace no longer supports"
-                            " republishing it"
-                        )
-                    else:
-                        decision, details, note_commit_sha = steered
-            if recorded is not None and unreachable is not None:
-                outcome = recorded[0]
-                comment_posted = False
-                retain_branch = True
-                self._event_log(
-                    "recorded_verdict_held",
-                    f"the verdict {recorded[0].value} recorded before the restart"
-                    f" was not republished: {unreachable}; the attempt stays"
-                    " retained for `recovery retry` or `recovery release`.",
-                    level="WARNING",
-                    issue_number=claim.issue.number,
-                )
+                else:
+                    outcome = AttemptOutcome.INFRASTRUCTURE_ERROR
+                    comment_posted = False
+                    retain_branch = True
+                    self._event_log(
+                        "workspace_hold",
+                        f"{unreachable} The branch, checkpoint, and working tree "
+                        "are preserved for inspection; issue intake is held until "
+                        "the workspace is repaired by an operator.",
+                        level="WARNING",
+                        issue_number=claim.issue.number,
+                    )
             elif _is_conflict_attempt(checkpoint):
                 # A retained conflict attempt recovers as a conflict error
                 # (a failure toward the budget, possibly escalating), never
@@ -8986,54 +8988,6 @@ def _recorded_verdict(checkpoint: object) -> tuple[AttemptOutcome, str | None] |
         return (AttemptOutcome(verdict.outcome), verdict.reason)
     except ValueError:
         return None
-
-
-def _decided_outcome(decision: CompletionDecision) -> AttemptOutcome | None:
-    """The outcome a publication decision aims at (``complete`` when eligible)."""
-
-    if decision.outcome is not None:
-        return decision.outcome
-    if decision.publication_eligible:
-        return AttemptOutcome.COMPLETE
-    return None
-
-
-def _decision_for_recorded_verdict(
-    outcome: AttemptOutcome,
-    reason: str | None,
-    inferred: CompletionDecision,
-    details: str,
-    note_sha: str | None,
-    has_commits: bool,
-) -> tuple[CompletionDecision, str, str | None] | None:
-    """Steer a recovery republication towards the recorded verdict.
-
-    Returns the ``(decision, details, note_sha)`` to publish, or ``None``
-    when safe republication cannot reach the recorded verdict: a recorded
-    ``handoff`` whose note inference no longer finds, or a recorded
-    ``complete`` the retained workspace no longer shows as published.
-    The inferred decision is kept whenever it already aims at the recorded
-    verdict; any other recorded outcome republishes as a plain result.
-    """
-
-    if _decided_outcome(inferred) is outcome:
-        return (inferred, details, note_sha)
-    if outcome in (AttemptOutcome.HANDOFF, AttemptOutcome.COMPLETE):
-        # A handoff needs its recovered note, which inference did not find.
-        # A recorded complete always reached publishing (the publisher marks
-        # it before opening the pull request), where inference agrees; from
-        # an earlier phase a complete republication would push the branch
-        # and then fail, so it is never forced.
-        return None
-    text = reason or (
-        f"Republishing the verdict {outcome.value} recorded at publication."
-    )
-    path = (
-        PublicationPath.PARTIAL
-        if outcome is AttemptOutcome.INCOMPLETE and has_commits
-        else PublicationPath.NONE
-    )
-    return (CompletionDecision(outcome, False, path, (text,)), text, None)
 
 
 def _exception_detail(error: Exception) -> str:
