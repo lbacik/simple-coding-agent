@@ -26,11 +26,15 @@ import threading
 from pathlib import Path
 
 from simple_coding_agent.agent_version import agent_version
+from simple_coding_agent.control_acknowledgement import (
+    CommandAcknowledgement as CommandAcknowledgement,
+)
 from simple_coding_agent.operator_handoff import (
     HANDOFF_ABSOLUTE_DEADLINE_SECONDS as HANDOFF_ABSOLUTE_DEADLINE_SECONDS,
     HANDOFF_MODEL_DEADLINE_SECONDS as HANDOFF_MODEL_DEADLINE_SECONDS,
     HANDOFF_PUBLICATION_ALLOWANCE_SECONDS as HANDOFF_PUBLICATION_ALLOWANCE_SECONDS,
     handoff_deadlines as handoff_deadlines,
+    operator_handoff_deadlines as operator_handoff_deadlines,
 )
 
 
@@ -42,13 +46,10 @@ class IntakeState(StrEnum):
     STOPPED = "stopped"
 
 
-class CommandAcknowledgement(StrEnum):
-    """Durable lifecycle acknowledgement of one operator command."""
-
-    ACCEPTED = "accepted"
-    COMPLETED = "completed"
-    SUPERSEDED = "superseded"
-    NOT_FULFILLED = "not fulfilled"
+# ``CommandAcknowledgement`` now lives in
+# ``simple_coding_agent.control_acknowledgement`` so the Operator Handoff
+# interpreter can type its snapshot without a cycle; it is re-exported here
+# for backwards compatibility.
 
 
 class ControlStoreError(RuntimeError):

@@ -110,7 +110,7 @@ def _offline_next_issue(snapshot: OfflineControlSnapshot) -> dict | None:
 
 
 def _offline_handoff(snapshot: OfflineControlSnapshot) -> dict | None:
-    from simple_coding_agent.control import handoff_deadlines
+    from simple_coding_agent.control import operator_handoff_deadlines
 
     request_id = snapshot.handoff_request_id
     if request_id is None:
@@ -119,7 +119,7 @@ def _offline_handoff(snapshot: OfflineControlSnapshot) -> dict | None:
         (entry for entry in snapshot.commands if entry.request_id == request_id),
         None,
     )
-    deadlines = handoff_deadlines(snapshot.handoff_accepted_at)
+    deadlines = operator_handoff_deadlines(snapshot.handoff_accepted_at)
     return {
         "request_id": request_id,
         "accepted_at": snapshot.handoff_accepted_at,

@@ -1,4 +1,4 @@
-"""The Operator handoff deep module (issue #112).
+"""The Operator handoff deep module (issues #112, #448).
 
 Interprets the Operator Handoff command the ControlStore persists: its
 lifecycle (accepted → delivering → begun → completed / not fulfilled), the
@@ -6,10 +6,14 @@ deadlines computed *and* parsed in one place, the due action handed to the
 executor (``fallback`` / ``expire``), and the verdict handed to the Finalize
 attempt policies (owned / failed / hold).
 
-The ControlStore remains the persistence and transition boundary; this
-module interprets the snapshots it persists. Every time-dependent function
-takes ``now`` explicitly, so tests run on a fake clock against a real
-sqlite ControlStore in tmp.
+Ownership (issue #448 decision): the ControlStore remains the persistence
+and transition boundary (``submit_handoff``, ``mark_handoff_delivering``,
+``mark_handoff_begun``, ``complete_handoff``, ``fail_handoff`` stay atomic
+SQL transitions so ordering, retries and intake stay together); this module
+owns the interpretation — the typed snapshot, deadlines, verdict table and
+every ``not fulfilled`` reason. Every time-dependent function takes ``now``
+explicitly, so tests run on a fake clock against a real sqlite ControlStore
+in tmp.
 """
 
 from __future__ import annotations
@@ -18,6 +22,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
+
+from simple_coding_agent.control_acknowledgement import CommandAcknowledgement
 
 # Operator-handoff timing from the durable acceptance commit: the model must
 # finish its local handoff work within 240 seconds, and the driving process
@@ -35,7 +41,10 @@ HANDOFF_ABSOLUTE_DEADLINE_SECONDS = (
 OPERATOR_HANDOFF_DELIVERY_WINDOW_SECONDS = 60
 
 #: Narrow verdict handed to the lifecycle after finalization.
-HandoffVerdict = Literal["owned", "failed", "hold"]
+OperatorHandoffVerdict = Literal["owned", "failed", "hold"]
+#: Backwards-compatible unqualified alias (issue #448: prefer
+#: ``OperatorHandoffVerdict``).
+HandoffVerdict = OperatorHandoffVerdict
 
 @dataclass(frozen=True)
 class OperatorHandoff:
@@ -56,7 +65,7 @@ OperatorHandoffReporter = Callable[[str, str], None]
 class OperatorHandoffControl(Protocol):
     """The control boundary a model attempt uses to serve one handoff request."""
 
-    def snapshot(self) -> dict | None: ...
+    def snapshot(self) -> dict | OperatorHandoffSnapshot | None: ...
 
     def mark_delivering(self, request_id: str) -> bool: ...
 
@@ -65,6 +74,147 @@ class OperatorHandoffControl(Protocol):
     def complete(self, request_id: str, detail: str) -> None: ...
 
     def fail(self, request_id: str, reason: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class OperatorHandoffSnapshot:
+    """Typed view of the tracked Operator Handoff snapshot (issue #448).
+
+    The ControlStore persists the snapshot as a plain ``dict``; this frozen
+    dataclass is the single typed interpretation both the executor and the
+    lifecycle read through. ``acknowledgement`` is a
+    :class:`CommandAcknowledgement` (or ``None`` when the stored value is
+    missing/unknown) so callers never compare raw strings to literals.
+    """
+
+    request_id: str
+    accepted_at: str | None
+    begun: bool
+    phase: str
+    acknowledgement: CommandAcknowledgement | None
+    detail: str | None
+    model_deadline_at: str | None
+    publication_deadline_at: str | None
+
+    @classmethod
+    def from_dict(
+        cls, snapshot: dict | OperatorHandoffSnapshot | None
+    ) -> OperatorHandoffSnapshot | None:
+        """Coerce a control ``handoff_snapshot`` dict to the typed view."""
+
+        if snapshot is None:
+            return None
+        if isinstance(snapshot, OperatorHandoffSnapshot):
+            return snapshot
+        if not isinstance(snapshot, dict):
+            return None
+        request_id = snapshot.get("request_id")
+        if not isinstance(request_id, str):
+            request_id = ""
+        accepted_at = snapshot.get("accepted_at")
+        if not isinstance(accepted_at, str):
+            accepted_at = None
+        begun = snapshot.get("begun") is True
+        phase = snapshot.get("phase")
+        if not isinstance(phase, str) or not phase:
+            phase = "accepted"
+        raw_ack = snapshot.get("acknowledgement")
+        acknowledgement: CommandAcknowledgement | None = None
+        if isinstance(raw_ack, CommandAcknowledgement):
+            acknowledgement = raw_ack
+        elif isinstance(raw_ack, str) and raw_ack:
+            try:
+                acknowledgement = CommandAcknowledgement(raw_ack)
+            except ValueError:
+                acknowledgement = None
+        detail = snapshot.get("detail")
+        if not isinstance(detail, str):
+            detail = None
+        model_deadline_at = snapshot.get("model_deadline_at")
+        if not isinstance(model_deadline_at, str):
+            model_deadline_at = None
+        publication_deadline_at = snapshot.get("publication_deadline_at")
+        if not isinstance(publication_deadline_at, str):
+            publication_deadline_at = None
+        return cls(
+            request_id=request_id,
+            accepted_at=accepted_at,
+            begun=begun,
+            phase=phase,
+            acknowledgement=acknowledgement,
+            detail=detail,
+            model_deadline_at=model_deadline_at,
+            publication_deadline_at=publication_deadline_at,
+        )
+
+    @property
+    def accepted_at_dt(self) -> datetime | None:
+        """The parsed ``accepted_at`` timestamp, if it can be parsed."""
+
+        return parse_operator_accepted_at(self.accepted_at)
+
+    @property
+    def is_accepted(self) -> bool:
+        """Whether the tracked handoff is still awaiting completion."""
+
+        return self.acknowledgement is CommandAcknowledgement.ACCEPTED
+
+
+def coerce_operator_handoff_snapshot(
+    snapshot: dict | OperatorHandoffSnapshot | None,
+) -> OperatorHandoffSnapshot | None:
+    """Coerce a raw control snapshot dict to the typed view (or ``None``)."""
+
+    return OperatorHandoffSnapshot.from_dict(snapshot)
+
+
+def read_operator_handoff_snapshot(store: object) -> OperatorHandoffSnapshot | None:
+    """Read and coerce the tracked handoff snapshot, swallowing store errors.
+
+    Silent helper for budget/ownership probes: unreadable stores and missing
+    requests read as ``None`` (no handoff). Callers that must log
+    ``operator_handoff_resolution_unavailable`` keep their own ``try`` around
+    ``store.handoff_snapshot()`` and coerce with
+    :func:`coerce_operator_handoff_snapshot`.
+    """
+
+    try:
+        raw = store.handoff_snapshot()  # type: ignore[union-attr]
+    except Exception:
+        return None
+    return OperatorHandoffSnapshot.from_dict(raw)
+
+
+def _snapshot_ack_value(
+    snapshot: dict | OperatorHandoffSnapshot | None,
+) -> str | None:
+    """Return the acknowledgement string for dict or typed snapshots."""
+
+    if isinstance(snapshot, OperatorHandoffSnapshot):
+        return (
+            snapshot.acknowledgement.value
+            if snapshot.acknowledgement is not None
+            else None
+        )
+    if isinstance(snapshot, dict):
+        raw = snapshot.get("acknowledgement")
+        if isinstance(raw, CommandAcknowledgement):
+            return raw.value
+        if isinstance(raw, str):
+            return raw
+    return None
+
+
+def _snapshot_field(
+    snapshot: dict | OperatorHandoffSnapshot | None, name: str
+) -> object:
+    """Read one snapshot field from a dict or typed snapshot."""
+
+    if isinstance(snapshot, OperatorHandoffSnapshot):
+        return getattr(snapshot, name, None)
+    if isinstance(snapshot, dict):
+        return snapshot.get(name)
+    return None
 
 
 def parse_operator_accepted_at(value: object) -> datetime | None:
@@ -91,7 +241,7 @@ def format_control_timestamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def handoff_deadlines(accepted_at: object) -> dict[str, str | None]:
+def operator_handoff_deadlines(accepted_at: object) -> dict[str, str | None]:
     """Compute the handoff deadlines from the acceptance timestamp.
 
     Returns ``model_deadline_at`` (acceptance + 240s) and
@@ -114,7 +264,9 @@ def handoff_deadlines(accepted_at: object) -> dict[str, str | None]:
     }
 
 
-def publish_budget_for_snapshot(snapshot: dict | None, now: datetime) -> float | None:
+def operator_handoff_publish_budget(
+    snapshot: dict | OperatorHandoffSnapshot | None, now: datetime
+) -> float | None:
     """Bound one publication call by the pending handoff's remaining budget.
 
     Returns ``min(120, 360 - elapsed-since-acceptance)`` seconds, clamped at
@@ -123,17 +275,17 @@ def publish_budget_for_snapshot(snapshot: dict | None, now: datetime) -> float |
     acceptance stored in control, so a restart never renews it.
     """
 
-    if snapshot is None or snapshot.get("acknowledgement") != "accepted":
+    if snapshot is None or _snapshot_ack_value(snapshot) != "accepted":
         return None
-    accepted_at = parse_operator_accepted_at(snapshot.get("accepted_at"))
+    accepted_at = parse_operator_accepted_at(_snapshot_field(snapshot, "accepted_at"))
     if accepted_at is None:
         return None
     remaining = HANDOFF_ABSOLUTE_DEADLINE_SECONDS - (now - accepted_at).total_seconds()
     return max(0.0, min(float(HANDOFF_PUBLICATION_ALLOWANCE_SECONDS), remaining))
 
 
-def handoff_completion_cause(
-    snapshot: dict,
+def operator_handoff_completion_cause(
+    snapshot: dict | OperatorHandoffSnapshot,
     *,
     outcome_value: str,
     handoff_outcome_value: str,
@@ -161,7 +313,7 @@ def handoff_completion_cause(
         return "model execution never began the handoff skill"
     if not note_valid:
         return f"the committed handoff note is not a valid operator note ({note_why})"
-    accepted_at = parse_operator_accepted_at(snapshot.get("accepted_at"))
+    accepted_at = parse_operator_accepted_at(_snapshot_field(snapshot, "accepted_at"))
     if accepted_at is None:
         return (
             "the original acceptance time is unavailable, so the"
@@ -171,7 +323,7 @@ def handoff_completion_cause(
         return (
             "the 360-second budget from acceptance elapsed before"
             " publication, release, and cleanup finished"
-            f" (accepted {snapshot.get('accepted_at')})"
+            f" (accepted {_snapshot_field(snapshot, 'accepted_at')})"
         )
     if (
         check_allowance
@@ -186,7 +338,9 @@ def handoff_completion_cause(
     return None
 
 
-def not_fulfilled_reason(request_id: str, cause: str, *, attempt_id: str | None) -> str:
+def operator_handoff_not_fulfilled_reason(
+    request_id: str, cause: str, *, attempt_id: str | None
+) -> str:
     """The ``not fulfilled`` reason recorded when an accepted handoff fails.
 
     With an attempt ID the reason ends in the ``of attempt <id>.`` clause
@@ -202,7 +356,7 @@ def not_fulfilled_reason(request_id: str, cause: str, *, attempt_id: str | None)
     )
 
 
-def handoff_owned_by_attempt(detail: object, attempt_id: str) -> bool:
+def operator_handoff_owned_by_attempt(detail: object, attempt_id: str) -> bool:
     """Whether the tracked handoff failure was recorded for this attempt.
 
     The hold records its retaining attempt ID in the ``not fulfilled``
@@ -223,7 +377,7 @@ def classify_verdict(
     *,
     completion_cause: str | None,
     owned_by_attempt: bool,
-) -> HandoffVerdict | None:
+) -> OperatorHandoffVerdict | None:
     """Map a snapshot plus the completion cause to the lifecycle verdict.
 
     This is the single verdict table behind the Finalize attempt's handoff
@@ -233,8 +387,11 @@ def classify_verdict(
     ``"hold"`` when the attempt must retain everything for operator
     recovery, ``"failed"`` when the failure belongs to another attempt (or
     is already terminal), and ``None`` when no handoff owns this attempt.
+    Accepts the raw stored string or :class:`CommandAcknowledgement`.
     """
 
+    if isinstance(acknowledgement, CommandAcknowledgement):
+        acknowledgement = acknowledgement.value
     if acknowledgement == "completed":
         return "owned"
     if acknowledgement != "accepted" and acknowledgement != "not fulfilled":
@@ -315,13 +472,19 @@ def operator_handoff_provider(
             snapshot = control.snapshot()
         except Exception:
             return None
-        if snapshot is None or snapshot.get("acknowledgement") != "accepted":
+        typed = (
+            snapshot
+            if isinstance(snapshot, OperatorHandoffSnapshot)
+            else OperatorHandoffSnapshot.from_dict(
+                snapshot if isinstance(snapshot, dict) else None
+            )
+        )
+        if typed is None or typed.acknowledgement is not CommandAcknowledgement.ACCEPTED:
             return None
-        request_id = snapshot.get("request_id")
-        accepted_at = parse_operator_accepted_at(snapshot.get("accepted_at"))
-        if not isinstance(request_id, str) or not request_id or accepted_at is None:
+        accepted_at = parse_operator_accepted_at(typed.accepted_at)
+        if not typed.request_id or accepted_at is None:
             return None
-        return OperatorHandoff(request_id=request_id, accepted_at=accepted_at)
+        return OperatorHandoff(request_id=typed.request_id, accepted_at=accepted_at)
 
     return provider
 
@@ -424,6 +587,67 @@ class ControlOperatorHandoff:
                 pass
 
 
+#: Backwards-compatible aliases for the pre-#448 unqualified names.
+#: New code prefers the ``operator_handoff_*`` forms.
+handoff_deadlines = operator_handoff_deadlines
+publish_budget_for_snapshot = operator_handoff_publish_budget
+handoff_completion_cause = operator_handoff_completion_cause
+not_fulfilled_reason = operator_handoff_not_fulfilled_reason
+handoff_owned_by_attempt = operator_handoff_owned_by_attempt
+#: Prefixed alias for the single verdict table.
+operator_handoff_classify_verdict = classify_verdict
+
+
+def operator_handoff_unserved_reason(request_id: str, cause: str) -> str:
+    """Reason for a handoff that never reached model execution.
+
+    Preserves the runner wording (``was not delivered ...``): the request
+    latched no execution, so intake still stops but nothing is retained for
+    a specific attempt. ``cause`` is the only variable part.
+    """
+
+    return (
+        f"Operator handoff {request_id} was not delivered to model"
+        f" execution, so it is not fulfilled; {cause}."
+    )
+
+
+def operator_handoff_invalid_note_reason(
+    request_id: str, cited_reason: object, *, expected_reason: str = "operator_request"
+) -> str:
+    """Reason for a served handoff whose note cites the wrong reason."""
+
+    return (
+        f"Operator handoff {request_id} is not fulfilled: the"
+        f" committed handoff note cites reason {cited_reason!r} instead of"
+        f" `{expected_reason}`; the valid handoff still"
+        " publishes for human-approved continuation."
+    )
+
+
+def operator_handoff_ordinary_outcome_reason(
+    request_id: str, outcome_name: str
+) -> str:
+    """Reason for a served handoff that ended with an ordinary outcome."""
+
+    return (
+        f"Operator handoff {request_id} is not fulfilled: model"
+        f" execution ended with the ordinary outcome {outcome_name}"
+        " without a valid operator handoff note."
+    )
+
+
+def operator_handoff_interrupted_reason(request_id: str, cause: str) -> str:
+    """Reason for an accepted handoff left behind by a gone attempt.
+
+    Preserves the orphan/interrupted wording (no retention suffix and no
+    attempt clause): crash recovery and orphan reaping mark the command
+    ``not fulfilled`` without attributing it to a retaining attempt.
+    """
+
+    return f"Operator handoff {request_id} is not fulfilled: {cause}"
+
+
 __all__ = [
     "HANDOFF_ABSOLUTE_DEADLINE_SECONDS",
     "HANDOFF_MODEL_DEADLINE_SECONDS",
@@ -435,17 +659,31 @@ __all__ = [
     "OperatorHandoffControl",
     "OperatorHandoffProvider",
     "OperatorHandoffReporter",
+    "OperatorHandoffSnapshot",
+    "OperatorHandoffVerdict",
     "classify_verdict",
+    "coerce_operator_handoff_snapshot",
     "format_control_timestamp",
     "handoff_completion_cause",
     "handoff_deadlines",
     "handoff_owned_by_attempt",
     "not_fulfilled_reason",
     "operator_due_action",
+    "operator_handoff_classify_verdict",
+    "operator_handoff_completion_cause",
+    "operator_handoff_deadlines",
+    "operator_handoff_interrupted_reason",
+    "operator_handoff_invalid_note_reason",
+    "operator_handoff_not_fulfilled_reason",
+    "operator_handoff_ordinary_outcome_reason",
+    "operator_handoff_owned_by_attempt",
     "operator_handoff_provider",
+    "operator_handoff_publish_budget",
     "operator_handoff_reporter",
+    "operator_handoff_unserved_reason",
     "operator_stream_wait_seconds",
     "parse_operator_accepted_at",
     "publish_budget_for_snapshot",
+    "read_operator_handoff_snapshot",
     "wire_operator_handoff",
 ]
