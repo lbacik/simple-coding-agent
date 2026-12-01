@@ -2576,7 +2576,7 @@ def test_token_hard_ceiling_applies_after_the_main_thread_invoked_handoff(
 def test_sdk_budget_error_below_the_token_ceiling_gets_one_followup(
     tmp_path: Path,
 ) -> None:
-    from simple_coding_agent.lifecycle import _classify_handoff_reason
+    from simple_coding_agent.handoff_note import classify_handoff_reason
 
     captured: list[FakeClient] = []
 
@@ -2605,13 +2605,13 @@ def test_sdk_budget_error_below_the_token_ceiling_gets_one_followup(
     assert execution.status is ModelExecutionStatus.MODEL_LIMIT_REACHED
     assert execution.token_hard_ceiling_reached is False
     assert len(captured[0].queried_prompts) == 1
-    assert _classify_handoff_reason(execution) == "cost_hard_limit"
+    assert classify_handoff_reason(execution) == "cost_hard_limit"
 
 
 def test_sdk_budget_error_at_the_token_ceiling_gets_no_followup(
     tmp_path: Path,
 ) -> None:
-    from simple_coding_agent.lifecycle import _classify_handoff_reason
+    from simple_coding_agent.handoff_note import classify_handoff_reason
 
     captured: list[FakeClient] = []
 
@@ -2649,7 +2649,7 @@ def test_sdk_budget_error_at_the_token_ceiling_gets_no_followup(
     assert execution.status is ModelExecutionStatus.MODEL_LIMIT_REACHED
     assert execution.token_hard_ceiling_reached is True
     assert captured[0].queried_prompts == []
-    assert _classify_handoff_reason(execution) == "token_hard_ceiling"
+    assert classify_handoff_reason(execution) == "token_hard_ceiling"
 
 
 def _result_with_usage(model_usage: dict[str, dict[str, int]], **extra: object) -> object:
@@ -3301,7 +3301,7 @@ def test_note_only_followup_recommit_validates(tmp_path: Path) -> None:
     """W1 -> N1 -> N2(header=W1) validates: the note names the work beneath N1."""
 
     from simple_coding_agent.git_workspace import AttemptCommit
-    from simple_coding_agent.lifecycle import _validate_handoff_note
+    from simple_coding_agent.handoff_note import validate_handoff_note
 
     repo, base, w1 = _snapshot_repo(tmp_path)
     executor, _, post_hook = _handoff_executor(tmp_path, repo, base)
@@ -3326,7 +3326,7 @@ def test_note_only_followup_recommit_validates(tmp_path: Path) -> None:
     _git(repo, "commit", "-m", "Handoff note: issue #149")
     n2 = _git(repo, "rev-parse", "HEAD")
 
-    validation = _validate_handoff_note(
+    validation = validate_handoff_note(
         AttemptCommit(revision=n2, subject="Handoff note: issue #149"),
         [
             AttemptCommit(revision=n2, subject="Handoff note: issue #149"),
@@ -3428,7 +3428,7 @@ def test_followup_note_with_fresh_header_validates(tmp_path: Path) -> None:
     """W1 -> N1 -> W2 -> N2(header=W2) passes validation; header=W1 does not."""
 
     from simple_coding_agent.git_workspace import AttemptCommit
-    from simple_coding_agent.lifecycle import _validate_handoff_note
+    from simple_coding_agent.handoff_note import validate_handoff_note
 
     repo, base, w1 = _snapshot_repo(tmp_path)
     executor, _, post_hook = _handoff_executor(tmp_path, repo, base)
@@ -3463,7 +3463,7 @@ def test_followup_note_with_fresh_header_validates(tmp_path: Path) -> None:
     note_commit = commits[0]
     (repo / ".agent" / "handoff").mkdir(parents=True, exist_ok=True)
 
-    fresh = _validate_handoff_note(
+    fresh = validate_handoff_note(
         note_commit,
         commits,
         149,
@@ -3481,7 +3481,7 @@ def test_followup_note_with_fresh_header_validates(tmp_path: Path) -> None:
         f"- last_work_commit: {w1}\n"
     )
     note_path.write_text(stale_path_text)
-    stale = _validate_handoff_note(
+    stale = validate_handoff_note(
         note_commit,
         commits,
         149,

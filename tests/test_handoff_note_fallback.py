@@ -12,11 +12,11 @@ from pathlib import Path
 
 from simple_coding_agent.completion import AttemptOutcome
 from simple_coding_agent.handoff_note import (
-    build_emergency_handoff_note as _build_emergency_handoff_note,
-    extract_recovered_handoff_note as _extract_recovered_handoff_note,
-    is_complete_handoff_note as _is_complete_handoff_note,
-    recovered_note_names_expected_work as _recovered_note_names_expected_work,
-    validate_handoff_note as _validate_handoff_note,
+    build_emergency_handoff_note,
+    extract_recovered_handoff_note,
+    is_complete_handoff_note,
+    recovered_note_names_expected_work,
+    validate_handoff_note,
 )
 from simple_coding_agent.model_execution import (
     ModelExecution,
@@ -135,7 +135,7 @@ def _validate_workspace_note(
     note_commit = workspace.handoff_note_commit(
         prepared, issue_number, attempt_id="unused"
     )
-    return _validate_handoff_note(
+    return validate_handoff_note(
         note_commit,
         commits,
         issue_number,
@@ -238,16 +238,16 @@ def test_recovered_note_counts_as_complete_while_emergency_does_not() -> None:
         + "\nRecovered by the runtime from the model's final response: the model "
         "wrote this note but did not commit it.\n"
     )
-    assert _is_complete_handoff_note(recovered, 24) is True
+    assert is_complete_handoff_note(recovered, 24) is True
 
-    emergency = _build_emergency_handoff_note(
+    emergency = build_emergency_handoff_note(
         issue_number=24,
         started_at="2026-11-21T09:55:06Z",
         reason="token_soft_threshold",
         last_work_commit="abc1234",
         explanation="stopped",
     )
-    assert _is_complete_handoff_note(emergency, 24) is False
+    assert is_complete_handoff_note(emergency, 24) is False
 
 
 def test_recovery_skips_blocks_that_do_not_belong_to_this_attempt(tmp_path: Path) -> None:
@@ -331,35 +331,35 @@ def test_extractor_prefers_the_first_qualifying_block() -> None:
     other = _note_body(issue_number=25, started_at=attempt_id, last_work_commit="abc1234")
     good = _note_body(started_at=attempt_id, last_work_commit="abc1234")
     text = f"notes:\n```\n{other}\n```\nand:\n```markdown\n{good}\n```\n"
-    assert _extract_recovered_handoff_note(text, 24, attempt_id) == good.strip()
+    assert extract_recovered_handoff_note(text, 24, attempt_id) == good.strip()
 
 
 def test_extractor_rejects_unusable_blocks() -> None:
     attempt_id = "2026-11-21T09:55:06.061488Z"
-    assert _extract_recovered_handoff_note(None, 24, attempt_id) is None
-    assert _extract_recovered_handoff_note("", 24, attempt_id) is None
+    assert extract_recovered_handoff_note(None, 24, attempt_id) is None
+    assert extract_recovered_handoff_note("", 24, attempt_id) is None
     assert (
-        _extract_recovered_handoff_note("no fences here", 24, attempt_id) is None
+        extract_recovered_handoff_note("no fences here", 24, attempt_id) is None
     )
     bad_reason = _note_body(
         started_at=attempt_id, last_work_commit="abc1234", reason="bogus"
     )
     assert (
-        _extract_recovered_handoff_note(f"```\n{bad_reason}\n```", 24, attempt_id)
+        extract_recovered_handoff_note(f"```\n{bad_reason}\n```", 24, attempt_id)
         is None
     )
     unclosed = f"```\n{_note_body(started_at=attempt_id, last_work_commit='abc1234')}"
-    assert _extract_recovered_handoff_note(unclosed, 24, attempt_id) is None
+    assert extract_recovered_handoff_note(unclosed, 24, attempt_id) is None
 
 
 def test_recovered_block_must_name_the_expected_work_commit(tmp_path: Path) -> None:
     expected = "commit-0007"
     good = _note_body(started_at="x", last_work_commit=expected)
-    assert _recovered_note_names_expected_work(good, expected, tmp_path) is True
+    assert recovered_note_names_expected_work(good, expected, tmp_path) is True
     prefix = _note_body(started_at="x", last_work_commit=expected[:9])
-    assert _recovered_note_names_expected_work(prefix, expected, tmp_path) is True
+    assert recovered_note_names_expected_work(prefix, expected, tmp_path) is True
     stale = _note_body(started_at="x", last_work_commit="deadbeef1234abcd")
-    assert _recovered_note_names_expected_work(stale, expected, tmp_path) is False
+    assert recovered_note_names_expected_work(stale, expected, tmp_path) is False
 
 
 def test_recovered_block_with_trailing_annotation_names_expected_work(
@@ -369,12 +369,12 @@ def test_recovered_block_with_trailing_annotation_names_expected_work(
     annotated = _note_body(
         started_at="x", last_work_commit=f"{expected} (sealed)"
     )
-    assert _recovered_note_names_expected_work(annotated, expected, tmp_path) is True
+    assert recovered_note_names_expected_work(annotated, expected, tmp_path) is True
     annotated_prefix = _note_body(
         started_at="x", last_work_commit=f"{expected[:9]} (extra text)"
     )
     assert (
-        _recovered_note_names_expected_work(annotated_prefix, expected, tmp_path)
+        recovered_note_names_expected_work(annotated_prefix, expected, tmp_path)
         is True
     )
 
