@@ -110,18 +110,55 @@ def test_stop_arriving_during_a_claim_applies_to_the_claimed_attempt(
         return original_claim()
 
     tracker.claim_next = blocking_claim  # type: ignore[method-assign]
+
+    # Hold the attempt open until the stop has committed. The claim gate
+    # below guarantees the stop is submitted while the claim holds the
+    # shared claim/command lock, but after the claim releases that lock a
+    # descheduled submitter could still lose the race with the worker
+    # finishing the whole attempt: the stop would then land on an idle
+    # lifecycle (COMPLETED) instead of the claimed attempt (ACCEPTED).
+    # Blocking the runner on the commit closes that window entirely, so the
+    # ordering is deterministic under any thread scheduling.
+    started = threading.Event()
+    stop_committed = threading.Event()
+
+    def blocking_runner(received_claim: Claim, profile: object, prepared: object):
+        started.set()
+        assert stop_committed.wait(timeout=30)
+        return evidence()
+
+    lifecycle.set_attempt_runner(blocking_runner)
     worker = threading.Thread(target=lifecycle.run_once)
     worker.start()
     assert entered.wait(timeout=30)
 
     submitted: dict[str, object] = {}
+    stop_entered = threading.Event()
+    original_submit_stop = lifecycle.submit_stop
+
+    def observing_submit_stop(request_id: str):
+        # Fires before the shared claim/command lock is acquired. The worker
+        # holds that lock for the whole blocked claim, so once this fires the
+        # submitter is queued on the lock: the claim must finish (checkpoint
+        # started) before the stop can commit.
+        stop_entered.set()
+        record = original_submit_stop(request_id)
+        stop_committed.set()
+        return record
+
+    lifecycle.submit_stop = observing_submit_stop  # type: ignore[method-assign]
 
     def do_submit() -> None:
         submitted["record"] = lifecycle.submit_stop("req-stop")
 
     submitter = threading.Thread(target=do_submit)
     submitter.start()
+    # Release the claim only after the stop is demonstrably queued: the stop
+    # then commits against the claimed attempt, and the blocked runner keeps
+    # the attempt open until that commit lands.
+    assert stop_entered.wait(timeout=30)
     release.set()
+    assert started.wait(timeout=30)
     worker.join(timeout=30)
     submitter.join(timeout=30)
 
