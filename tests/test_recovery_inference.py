@@ -15,14 +15,17 @@ from simple_coding_agent.attempt_state import AttemptPhase
 from simple_coding_agent.completion import AttemptOutcome, PublicationPath
 from simple_coding_agent.recovery import (
     ConflictEvidence,
+    Evidence,
     HandoffNoteEvidence,
     ReleaseEvidence,
+    RetainedEvidence,
     RetryEvidence,
     SharedRecordEvidence,
     dirty_tree_snapshot,
     final_check_interrupted,
     infer_conflict_reason,
     infer_release_outcome,
+    infer_retained_attempt,
     infer_retry_decision,
     infer_shared_hold,
     publication_progress,
@@ -476,3 +479,154 @@ def test_shared_hold_older_record_proceeds() -> None:
         )
         is None
     )
+
+
+def _retained_base(**overrides: object) -> RetainedEvidence:
+    params: dict[str, object] = {
+        "phase": AttemptPhase.MODEL_RUNNING,
+        "commits": Evidence.present(True),
+        "final_check": Evidence.not_requested(),
+        "note": Evidence.not_requested(),
+        "recorded": Evidence.absent(),
+        "conflict": Evidence.not_requested(),
+        "shared": Evidence.not_requested(),
+        "is_conflict_attempt": False,
+    }
+    params.update(overrides)
+    return RetainedEvidence(**params)  # type: ignore[arg-type]
+
+
+def test_retained_matches_retry_and_release_tables_without_recorded() -> None:
+    evidence = _retained_base(
+        phase=AttemptPhase.MODEL_RUNNING,
+        commits=Evidence.present(True),
+    )
+    decision = infer_retained_attempt(evidence)
+
+    assert decision.hold is None
+    assert decision.retry.decision.outcome is AttemptOutcome.INCOMPLETE
+    assert decision.retry.decision.reasons == (MODEL_INTERRUPTED_WITH_COMMITS,)
+    assert decision.retry.advance_to_pushing is True
+    assert decision.release.outcome is AttemptOutcome.INCOMPLETE
+    assert "secured the retained work" in decision.release.reason
+
+
+def test_retained_recorded_incomplete_steers_retry_and_release() -> None:
+    evidence = _retained_base(
+        phase=AttemptPhase.PUBLISHING,
+        commits=Evidence.present(False),
+        recorded=Evidence.present((AttemptOutcome.INCOMPLETE, "tests failed")),
+    )
+    decision = infer_retained_attempt(evidence)
+
+    assert decision.hold is None
+    assert decision.retry.decision.outcome is AttemptOutcome.INCOMPLETE
+    assert decision.retry.details == "tests failed"
+    assert decision.release.outcome is AttemptOutcome.INCOMPLETE
+    assert "Publication recorded the verdict incomplete" in decision.release.reason
+    assert "tests failed" in decision.release.reason
+
+
+def test_retained_recorded_handoff_without_note_holds() -> None:
+    evidence = _retained_base(
+        phase=AttemptPhase.MODEL_RUNNING,
+        commits=Evidence.present(False),
+        recorded=Evidence.present((AttemptOutcome.HANDOFF, None)),
+    )
+    decision = infer_retained_attempt(evidence)
+
+    assert decision.hold is not None
+    assert "recorded verdict handoff" in decision.hold
+    assert decision.release.outcome is AttemptOutcome.HANDOFF
+    assert "Publication recorded the verdict handoff" in decision.release.reason
+
+
+def test_retained_recorded_complete_without_publishing_holds() -> None:
+    evidence = _retained_base(
+        phase=AttemptPhase.MODEL_RUNNING,
+        commits=Evidence.present(False),
+        recorded=Evidence.present((AttemptOutcome.COMPLETE, None)),
+    )
+    decision = infer_retained_attempt(evidence)
+
+    assert decision.hold is not None
+    assert "recorded verdict complete" in decision.hold
+    assert decision.release.outcome is AttemptOutcome.COMPLETE
+    assert "Publication recorded the verdict complete" in decision.release.reason
+
+
+def test_retained_conflict_probe_holds_retry_but_release_stays_best_effort() -> None:
+    evidence = _retained_base(
+        conflict=Evidence.present(
+            ConflictEvidence(issue_number=24, fetch_error="ValueError: boom")
+        ),
+    )
+    decision = infer_retained_attempt(evidence)
+
+    assert decision.hold is not None
+    assert "ambiguous" in decision.hold
+    # Release ignores the retry-only guard and still infers from the branch.
+    assert decision.release.outcome is AttemptOutcome.INCOMPLETE
+
+
+def test_retained_shared_newer_record_holds() -> None:
+    shared = SharedRecordEvidence(
+        issue_number=24,
+        attempt_id=A1,
+        repository=SHARED_REPO,
+        outcome=AttemptOutcome.HANDOFF,
+        record_issue_number=24,
+        record_repository=SHARED_REPO,
+        record_attempt_id=A2,
+    )
+    evidence = _retained_base(
+        phase=AttemptPhase.PUSHING,
+        commits=Evidence.present(True),
+        shared=Evidence.present(shared),
+    )
+    decision = infer_retained_attempt(evidence)
+
+    assert decision.hold is not None
+    assert "newer attempt" in decision.hold
+
+
+def test_retained_unreadable_commits_hold_retry_but_release_best_effort() -> None:
+    evidence = _retained_base(commits=Evidence.unreadable("OSError: down"))
+    decision = infer_retained_attempt(evidence)
+
+    assert decision.hold is not None
+    assert "missing or invalid" in decision.hold
+    assert decision.retry.has_commits is False
+    # Release treats the unreadable read as absent and still infers.
+    assert decision.release.outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
+
+
+def test_retained_not_requested_before_model_matches_absent() -> None:
+    requested = _retained_base(
+        phase=AttemptPhase.CLAIMED,
+        commits=Evidence.present(False),
+    )
+    skipped = _retained_base(
+        phase=AttemptPhase.CLAIMED,
+        commits=Evidence.not_requested(),
+    )
+    for evidence in (requested, skipped):
+        decision = infer_retained_attempt(evidence)
+        assert decision.hold is None
+        assert decision.retry.decision.outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
+        assert decision.retry.decision.reasons == (BEFORE_MODEL,)
+        assert decision.release.outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
+
+
+def test_retained_conflict_attempt_with_recorded_non_infra_holds() -> None:
+    evidence = _retained_base(
+        phase=AttemptPhase.MODEL_RUNNING,
+        commits=Evidence.present(True),
+        recorded=Evidence.present((AttemptOutcome.INCOMPLETE, "tests failed")),
+        is_conflict_attempt=True,
+    )
+    decision = infer_retained_attempt(evidence)
+
+    assert decision.hold is not None
+    assert "conflict attempt" in decision.hold
+    assert "recorded verdict incomplete" in decision.hold
