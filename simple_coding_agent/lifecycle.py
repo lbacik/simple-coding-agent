@@ -6799,9 +6799,11 @@ class AgentLifecycle:
         token_budget = record.get("token_budget")
         budget_used = None
         turns = None
+        cost_usd = None
         if isinstance(token_budget, dict):
             budget_used = token_budget.get("actual_tokens")
             turns = token_budget.get("turns")
+            cost_usd = token_budget.get("total_cost_usd")
         pull_request = record.get("pull_request")
         if pull_request is None:
             pull_request = self._observed_publication.get(attempt_id, {}).get(
@@ -6815,6 +6817,7 @@ class AgentLifecycle:
             "finished_at": completed_at,
             "budget_used": budget_used,
             "turns": turns,
+            "cost_usd": cost_usd,
             "pull_request": pull_request,
             "lifecycle_state": lifecycle_state,
         }

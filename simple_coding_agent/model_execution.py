@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 import functools
 import json
+import math
 from pathlib import Path
 import re
 import shlex
@@ -2920,10 +2921,11 @@ class ModelExecutor:
         the effective soft threshold at the main thread's latest context,
         measured per-category tokens over all threads, main-thread turns,
         the main-thread cache hit rate with its measured-response count,
-        context-window/compaction/subagent figures, and elapsed seconds.
-        No USD figure is included. The result is deeply immutable: nested
-        mappings are frozen too, so the caller only needs the top-level
-        ``MappingProxyType`` wrap before publishing.
+        context-window/compaction/subagent figures, elapsed seconds, and
+        the SDK-reported USD cost (``total_cost_usd`` once the terminal
+        result reports it; absent mid-run). The result is deeply immutable:
+        nested mappings are frozen too, so the caller only needs the
+        top-level ``MappingProxyType`` wrap before publishing.
         """
 
         threshold, rule, _reserve_tokens = self._effective_threshold()
@@ -2958,6 +2960,15 @@ class ModelExecutor:
             ),
             "cache_hit_rate": self._ledger.main_hit_rate(),
             "cache_counted": self._ledger.main_measured_response_count,
+            "cost_usd": self._total_cost_usd,
+            "cost_usd_basis": (
+                "measured" if self._total_cost_usd is not None else "unavailable"
+            ),
+            "cost_usd_reason": (
+                None
+                if self._total_cost_usd is not None
+                else "cost is reported only in the final result"
+            ),
             "elapsed_seconds": self._elapsed_seconds(),
             "context_window": self._context_window,
             "context_window_basis": self._context_window_basis,
@@ -3268,6 +3279,10 @@ class ModelExecutor:
     ) -> ModelExecution:
         token_budget = self._reconcile_token_budget(model_usage)
         self._log("model_execution_finished", f"status={status}; {explanation}")
+        try:
+            self._publish_attempt_view()
+        except Exception:
+            pass
         return ModelExecution(
             status=status,
             explanation=explanation,
@@ -3286,8 +3301,16 @@ class ModelExecutor:
 
     def _note_terminal(self, terminal: object) -> None:
         cost = getattr(terminal, "total_cost_usd", None)
-        if cost is not None:
-            self._total_cost_usd = cost
+        if isinstance(cost, bool):
+            return
+        if isinstance(cost, int):
+            if cost >= 0:
+                self._total_cost_usd = float(cost)
+            return
+        if isinstance(cost, float):
+            if math.isfinite(cost) and cost >= 0:
+                self._total_cost_usd = cost
+            return
 
     def _reconcile_token_budget(
         self, model_usage: Mapping[str, Any] | None

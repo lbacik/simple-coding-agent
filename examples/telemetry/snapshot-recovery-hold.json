@@ -58,6 +58,11 @@
       "value": 23,
       "basis": "measured"
     },
+    "cost_usd": {
+      "value": null,
+      "basis": "unavailable",
+      "reason": "not reported"
+    },
     "pull_request": null
   },
   "recent_events": [

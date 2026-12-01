@@ -139,3 +139,54 @@ def test_onboarding_mentions_the_discovery_label() -> None:
     assert "io.github.lbacik.agent-operator.contract" in content, (
         "Operator onboarding docs must mention the contract discovery labels"
     )
+
+
+def test_snapshot_examples_carry_cost_usd_figures() -> None:
+    """Every example with an attempt section carries its USD cost figure.
+
+    ``current_attempt.cost_usd`` is the cost so far (unavailable mid-run:
+    the SDK reports cost only in the terminal result, never zero);
+    ``last_finished.cost_usd`` is the attempt's final cost from its archive
+    (unavailable for archives without usage data). At least one example
+    must show an unavailable cost so the dashboard exercises that path.
+    """
+
+    seen_unavailable = False
+    for name in sorted(EXPECTED_SNAPSHOTS):
+        snapshot = _load(name)
+        current = snapshot.get("current_attempt")
+        if isinstance(current, dict):
+            assert "cost_usd" in current, f"{name}: current_attempt must carry cost_usd"
+            figure = current["cost_usd"]
+            assert figure["basis"] in ALLOWED_BASES, (
+                f"{name}: unknown current cost basis {figure['basis']!r}"
+            )
+            if figure["basis"] == "unavailable":
+                assert figure.get("value") is None, (
+                    f"{name}: unavailable current cost must have value null: {figure!r}"
+                )
+                assert isinstance(figure.get("reason"), str) and figure["reason"], (
+                    f"{name}: unavailable current cost must carry a reason"
+                )
+                seen_unavailable = True
+            else:
+                assert isinstance(figure.get("value"), (int, float)), (
+                    f"{name}: known current cost must carry a numeric value: {figure!r}"
+                )
+        last = snapshot.get("last_finished")
+        if isinstance(last, dict):
+            assert "cost_usd" in last, f"{name}: last_finished must carry cost_usd"
+            figure = last["cost_usd"]
+            assert figure["basis"] in ALLOWED_BASES, (
+                f"{name}: unknown last-finished cost basis {figure['basis']!r}"
+            )
+            if figure["basis"] == "unavailable":
+                assert figure.get("value") is None, (
+                    f"{name}: unavailable last-finished cost must have value null: {figure!r}"
+                )
+                seen_unavailable = True
+            else:
+                assert isinstance(figure.get("value"), (int, float)), (
+                    f"{name}: known last-finished cost must carry a numeric value: {figure!r}"
+                )
+    assert seen_unavailable, "at least one example must show an unavailable cost_usd"

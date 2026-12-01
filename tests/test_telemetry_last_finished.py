@@ -178,6 +178,11 @@ def test_finish_attempt_stores_the_shaped_last_finished() -> None:
         "finished_at": "2026-10-14T13:00:00Z",
         "budget_used": {"value": 812345, "basis": "measured"},
         "turns": {"value": 23, "basis": "measured"},
+        "cost_usd": {
+            "value": None,
+            "basis": "unavailable",
+            "reason": "not reported",
+        },
         "pull_request": {"number": 11, "url": "https://example.test/11"},
         "lifecycle_state": "finished",
     }
@@ -445,6 +450,11 @@ def test_seed_prefers_the_latest_completed_attempt(tmp_path: Path) -> None:
         "finished_at": "2026-10-14T15:00:00Z",
         "budget_used": {"value": 200, "basis": "measured"},
         "turns": {"value": 2, "basis": "measured"},
+        "cost_usd": {
+            "value": None,
+            "basis": "unavailable",
+            "reason": "not reported",
+        },
         "pull_request": None,
         "lifecycle_state": "finished",
     }
@@ -509,3 +519,87 @@ def test_seeded_last_finished_survives_alongside_the_next_attempt(
     assert seen[0]["current_attempt"]["issue_number"] == 9
     assert seen[0]["last_finished"] is not None
     assert seen[0]["last_finished"]["issue_number"] == 7
+
+
+# ---------------------------------------------------------------------------
+# cost_usd: the attempt's final USD cost
+# ---------------------------------------------------------------------------
+
+
+def test_finish_attempt_stores_a_measured_cost() -> None:
+    reporter = make_reporter()
+    reporter.finish_attempt(finished_summary(cost_usd=5.09))
+
+    last = reporter.snapshot(_StubControl())["last_finished"]
+
+    assert last is not None
+    assert last["cost_usd"] == {"value": 5.09, "basis": "measured"}
+
+
+def test_finish_attempt_keeps_an_estimated_cost_basis() -> None:
+    reporter = make_reporter()
+    reporter.finish_attempt(
+        finished_summary(cost_usd={"value": 1.5, "basis": "estimated"})
+    )
+
+    last = reporter.snapshot(_StubControl())["last_finished"]
+
+    assert last is not None
+    assert last["cost_usd"] == {"value": 1.5, "basis": "estimated"}
+
+
+def test_finish_attempt_without_cost_is_unavailable_never_zero() -> None:
+    reporter = make_reporter()
+    reporter.finish_attempt(finished_summary())
+
+    last = reporter.snapshot(_StubControl())["last_finished"]
+
+    assert last is not None
+    assert last["cost_usd"]["basis"] == "unavailable"
+    assert last["cost_usd"]["value"] is None
+    assert isinstance(last["cost_usd"]["reason"], str) and last["cost_usd"]["reason"]
+
+
+def test_seed_reads_total_cost_usd_from_the_archive(tmp_path: Path) -> None:
+    write_archive(
+        tmp_path,
+        7,
+        "2026-10-14T12:00:00.000001Z",
+        {
+            "started_at": "2026-10-14T12:00:00.000001Z",
+            "completed_at": "2026-10-14T13:00:00Z",
+            "outcome": "complete",
+            "issue_title": "Priced",
+            "token_budget": {
+                "actual_tokens": 100,
+                "turns": 2,
+                "total_cost_usd": 5.09,
+            },
+        },
+    )
+
+    last = load_last_finished(tmp_path)
+
+    assert last is not None
+    assert last["cost_usd"] == {"value": 5.09, "basis": "measured"}
+
+
+def test_seed_without_archive_cost_is_unavailable_never_zero(tmp_path: Path) -> None:
+    write_archive(
+        tmp_path,
+        7,
+        "2026-10-14T12:00:00.000001Z",
+        {
+            "started_at": "2026-10-14T12:00:00.000001Z",
+            "completed_at": "2026-10-14T13:00:00Z",
+            "outcome": "complete",
+            "issue_title": "Unpriced",
+            "token_budget": {"actual_tokens": 100, "turns": 2},
+        },
+    )
+
+    last = load_last_finished(tmp_path)
+
+    assert last is not None
+    assert last["cost_usd"]["basis"] == "unavailable"
+    assert last["cost_usd"]["value"] is None

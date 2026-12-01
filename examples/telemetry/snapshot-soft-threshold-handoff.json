@@ -65,7 +65,6 @@
   "current_attempt": {
     "attempt_id": "2026-09-30T09:00:00Z",
     "issue_number": 981,
-    "issue_title": "Example: migrate the synthetic report layout",
     "observed_at": "2026-09-30T12:04:10Z",
     "budget": {
       "used": {
@@ -197,6 +196,11 @@
       "basis": "unavailable",
       "reason": "not exposed through the gateway"
     },
+    "cost_usd": {
+      "value": null,
+      "basis": "unavailable",
+      "reason": "cost is reported only in the final result"
+    },
     "elapsed_seconds": {
       "value": 10500,
       "basis": "measured"
@@ -204,7 +208,8 @@
     "timeout_seconds": {
       "value": 3600,
       "basis": "configured"
-    }
+    },
+    "issue_title": "Example: migrate the synthetic report layout"
   },
   "last_finished": {
     "attempt_id": "2026-09-29T15:10:00Z",
@@ -218,6 +223,10 @@
     },
     "turns": {
       "value": 23,
+      "basis": "measured"
+    },
+    "cost_usd": {
+      "value": 4.12,
       "basis": "measured"
     },
     "pull_request": {

@@ -44,6 +44,10 @@
       "value": 23,
       "basis": "measured"
     },
+    "cost_usd": {
+      "value": 5.09,
+      "basis": "measured"
+    },
     "pull_request": {
       "number": 962,
       "url": "https://example.invalid/example-owner/example-repo/pull/962"
