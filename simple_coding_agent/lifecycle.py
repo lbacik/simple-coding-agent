@@ -178,14 +178,21 @@ from simple_coding_agent.handoff_note import (
     recovered_note_names_expected_work,
     validate_handoff_note_for_attempt,
 )
+from simple_coding_agent.control_acknowledgement import CommandAcknowledgement as _HandoffAck
 from simple_coding_agent.operator_handoff import (
     ControlOperatorHandoff as _ControlOperatorHandoff,
     OperatorHandoffControl as OperatorHandoffControl,
-    classify_verdict as _classify_handoff_verdict,
-    handoff_completion_cause as _handoff_completion_cause_core,
-    handoff_owned_by_attempt as _handoff_owned_by_attempt_core,
-    not_fulfilled_reason as _handoff_not_fulfilled_reason,
-    publish_budget_for_snapshot,
+    OperatorHandoffSnapshot as _OperatorHandoffSnapshot,
+    coerce_operator_handoff_snapshot as _coerce_handoff_snapshot,
+    operator_handoff_classify_verdict as _classify_handoff_verdict,
+    operator_handoff_completion_cause as _handoff_completion_cause_core,
+    operator_handoff_interrupted_reason as _handoff_interrupted_reason,
+    operator_handoff_invalid_note_reason as _handoff_invalid_note_reason,
+    operator_handoff_not_fulfilled_reason as _handoff_not_fulfilled_reason,
+    operator_handoff_ordinary_outcome_reason as _handoff_ordinary_outcome_reason,
+    operator_handoff_owned_by_attempt as _handoff_owned_by_attempt_core,
+    operator_handoff_publish_budget as _handoff_publish_budget_core,
+    operator_handoff_unserved_reason as _handoff_unserved_reason,
     wire_operator_handoff,
 )
 from simple_coding_agent.contract_events import (
@@ -1323,14 +1330,17 @@ class ModelAttemptRunner:
             decision.outcome.value if decision.outcome is not None else "unknown"
         )
         if late_snapshot is not None:
-            request_id = late_snapshot.get("request_id", "unknown")
+            typed_late = _coerce_handoff_snapshot(late_snapshot)
+            if typed_late is not None and typed_late.request_id:
+                request_id = typed_late.request_id
+            else:
+                request_id = late_snapshot.get("request_id", "unknown")
             cause = f"the attempt finalized with the ordinary outcome {outcome_name}"
             if decision.reasons:
                 cause += f": {decision.reasons[0]}"
             control.fail(
                 request_id,
-                f"Operator handoff {request_id} was not delivered to model"
-                f" execution, so it is not fulfilled; {cause}.",
+                _handoff_unserved_reason(request_id, cause),
             )
             return
         if served_request_id is None:
@@ -1340,17 +1350,16 @@ class ModelAttemptRunner:
             if reason != OPERATOR_HANDOFF_REASON:
                 control.fail(
                     served_request_id,
-                    f"Operator handoff {served_request_id} is not fulfilled: the"
-                    f" committed handoff note cites reason {reason!r} instead of"
-                    f" `{OPERATOR_HANDOFF_REASON}`; the valid handoff still"
-                    " publishes for human-approved continuation.",
+                    _handoff_invalid_note_reason(
+                        served_request_id,
+                        reason,
+                        expected_reason=OPERATOR_HANDOFF_REASON,
+                    ),
                 )
             return
         control.fail(
             served_request_id,
-            f"Operator handoff {served_request_id} is not fulfilled: model"
-            f" execution ended with the ordinary outcome {outcome_name}"
-            " without a valid operator handoff note.",
+            _handoff_ordinary_outcome_reason(served_request_id, outcome_name),
         )
 
     def _operator_note_reason(self, issue_number: int) -> str | None:
@@ -5972,24 +5981,49 @@ class AgentLifecycle:
                 level="WARNING",
             )
 
-    def _handoff_publish_budget(self) -> float | None:
-        """Bound one publication call by the pending handoff's remaining budget.
+    def _read_operator_handoff_snapshot(
+        self, *, issue_number: int | None = None, log_on_error: bool = False
+    ) -> _OperatorHandoffSnapshot | None:
+        """Single ControlStore snapshot reader for the handoff policies.
 
-        Delegates to the Operator handoff module; see
-        ``publish_budget_for_snapshot``. Returns ``min(120, 360 -
-        elapsed-since-acceptance)`` seconds, clamped at zero, while an
-        operator handoff is accepted; otherwise None, keeping the
-        publisher's configured timeout.
+        Issue #448: the four Finalize-attempt readers
+        (``_handoff_publish_budget``, ``_handoff_owned_by_attempt``,
+        ``_hold_failed_handoff``, ``_resolve_pending_handoff``) plus the
+        orphan/interrupted fail path all read through here, so the
+        ``try``/``except`` around ``handoff_snapshot`` lives in one place.
+        Silent probes (budget, ownership) pass ``log_on_error=False``;
+        hold/resolve/fail pass ``True`` so an unreadable store keeps the
+        ``operator_handoff_resolution_unavailable`` event text.
         """
 
         store = self._control_store
         if store is None:
             return None
         try:
-            snapshot = store.handoff_snapshot()
-        except (ControlStoreError, RuntimeError, OSError):
+            raw = store.handoff_snapshot()
+        except (ControlStoreError, RuntimeError, OSError) as error:
+            if log_on_error:
+                self._event_log(
+                    "operator_handoff_resolution_unavailable",
+                    f"{_exception_detail(error)} The pending handoff keeps waiting;",
+                    level="ERROR",
+                    issue_number=issue_number,
+                )
             return None
-        return publish_budget_for_snapshot(snapshot, self._clock())
+        return _coerce_handoff_snapshot(raw)
+
+    def _handoff_publish_budget(self) -> float | None:
+        """Bound one publication call by the pending handoff's remaining budget.
+
+        Delegates to the Operator handoff module; see
+        ``operator_handoff_publish_budget``. Returns ``min(120, 360 -
+        elapsed-since-acceptance)`` seconds, clamped at zero, while an
+        operator handoff is accepted; otherwise None, keeping the
+        publisher's configured timeout.
+        """
+
+        snapshot = self._read_operator_handoff_snapshot()
+        return _handoff_publish_budget_core(snapshot, self._clock())
 
     def _publish_bounded(self, request: PublicationRequest):
         """Publish, bounding the call by the pending handoff's remaining budget."""
@@ -6004,7 +6038,7 @@ class AgentLifecycle:
 
     def _handoff_completion_cause(
         self,
-        snapshot: dict,
+        snapshot: dict | _OperatorHandoffSnapshot,
         *,
         issue_number: int,
         outcome: AttemptOutcome,
@@ -6026,13 +6060,17 @@ class AgentLifecycle:
         """
 
         note_valid, note_why = self._check_operator_note(issue_number, prepared)
+        if isinstance(snapshot, _OperatorHandoffSnapshot):
+            begun = snapshot.begun
+        else:
+            begun = snapshot.get("begun") is True
         return _handoff_completion_cause_core(
             snapshot,
             outcome_value=outcome.value,
             handoff_outcome_value=AttemptOutcome.HANDOFF.value,
             note_valid=note_valid,
             note_why=note_why,
-            begun=snapshot.get("begun") is True,
+            begun=begun,
             publication_started_at=publication_started_at,
             now=self._clock(),
             check_allowance=check_allowance,
@@ -6048,18 +6086,15 @@ class AgentLifecycle:
         hold writes, not a bare substring.
         """
 
-        store = self._control_store
-        if store is None or not attempt_id:
+        if not attempt_id:
             return False
-        try:
-            snapshot = store.handoff_snapshot()
-        except (ControlStoreError, RuntimeError, OSError):
+        snapshot = self._read_operator_handoff_snapshot()
+        if (
+            snapshot is None
+            or snapshot.acknowledgement is not _HandoffAck.NOT_FULFILLED
+        ):
             return False
-        if snapshot is None or snapshot.get("acknowledgement") != "not fulfilled":
-            return False
-        return _handoff_owned_by_attempt_core(
-            snapshot.get("detail"), attempt_id
-        )
+        return _handoff_owned_by_attempt_core(snapshot.detail, attempt_id)
 
     def _hold_failed_handoff(
         self,
@@ -6088,22 +6123,15 @@ class AgentLifecycle:
         store = self._control_store
         if store is None:
             return False
-        try:
-            snapshot = store.handoff_snapshot()
-        except (ControlStoreError, RuntimeError, OSError) as error:
-            self._event_log(
-                "operator_handoff_resolution_unavailable",
-                f"{_exception_detail(error)} The pending handoff keeps waiting;",
-                level="ERROR",
-                issue_number=issue_number,
-            )
-            return False
+        snapshot = self._read_operator_handoff_snapshot(
+            issue_number=issue_number, log_on_error=True
+        )
         if snapshot is None:
             return False
-        request_id = snapshot.get("request_id")
-        if not isinstance(request_id, str) or not request_id:
+        request_id = snapshot.request_id
+        if not request_id:
             return False
-        acknowledgement = snapshot.get("acknowledgement")
+        acknowledgement = snapshot.acknowledgement
         cause = (
             self._handoff_completion_cause(
                 snapshot,
@@ -6113,14 +6141,14 @@ class AgentLifecycle:
                 publication_started_at=publication_started_at,
                 check_allowance=check_allowance,
             )
-            if acknowledgement == "accepted"
+            if acknowledgement is _HandoffAck.ACCEPTED
             else None
         )
         verdict = _classify_handoff_verdict(
             acknowledgement,
             completion_cause=cause,
             owned_by_attempt=_handoff_owned_by_attempt_core(
-                snapshot.get("detail"), attempt_id
+                snapshot.detail, attempt_id
             ),
         )
         if verdict != "hold":
@@ -6165,28 +6193,21 @@ class AgentLifecycle:
         store = self._control_store
         if store is None:
             return None
-        try:
-            snapshot = store.handoff_snapshot()
-        except (ControlStoreError, RuntimeError, OSError) as error:
-            self._event_log(
-                "operator_handoff_resolution_unavailable",
-                f"{_exception_detail(error)} The pending handoff keeps waiting;",
-                level="ERROR",
-                issue_number=issue_number,
-            )
-            return None
+        snapshot = self._read_operator_handoff_snapshot(
+            issue_number=issue_number, log_on_error=True
+        )
         if snapshot is None:
             return None
-        acknowledgement = snapshot.get("acknowledgement")
-        if acknowledgement != "accepted":
+        acknowledgement = snapshot.acknowledgement
+        if acknowledgement is not _HandoffAck.ACCEPTED:
             # Already terminal (or not a handoff): report it untouched, so
             # crash replays and recovery retries resolve at most once.
             verdict = _classify_handoff_verdict(
                 acknowledgement, completion_cause=None, owned_by_attempt=False
             )
             return None if verdict is None else verdict == "owned"
-        request_id = snapshot.get("request_id")
-        if not isinstance(request_id, str) or not request_id:
+        request_id = snapshot.request_id
+        if not request_id:
             return None
         cause = self._handoff_completion_cause(
             snapshot,
@@ -6328,16 +6349,21 @@ class AgentLifecycle:
         store = self._control_store
         if store is None:
             return
+        snapshot = self._read_operator_handoff_snapshot(
+            issue_number=issue_number, log_on_error=True
+        )
+        if (
+            snapshot is None
+            or snapshot.acknowledgement is not _HandoffAck.ACCEPTED
+        ):
+            return
+        request_id = snapshot.request_id
+        if not request_id:
+            return
         try:
-            snapshot = store.handoff_snapshot()
-            if snapshot is None or snapshot.get("acknowledgement") != "accepted":
-                return
-            request_id = snapshot.get("request_id")
-            if not isinstance(request_id, str) or not request_id:
-                return
             resolved = store.fail_handoff(
                 request_id,
-                f"Operator handoff {request_id} is not fulfilled: {cause}",
+                _handoff_interrupted_reason(request_id, cause),
             )
         except (ControlStoreError, RuntimeError, OSError) as error:
             self._event_log(
