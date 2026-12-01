@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 import os
 from pathlib import Path
 import random
-import re
 import signal
-import subprocess
 import threading
 import time
 from typing import Any, Literal, Protocol
@@ -35,8 +34,6 @@ from simple_coding_agent.control import (
     ControlStore,
     ControlStoreError,
     ErrorsResetRejectedError,
-    HANDOFF_ABSOLUTE_DEADLINE_SECONDS,
-    HANDOFF_PUBLICATION_ALLOWANCE_SECONDS,
     IntakeState,
     NextIssueRejectedError,
     RecoveryHold,
@@ -53,12 +50,21 @@ from simple_coding_agent.completion import (
     VerificationOrderError,
     VerificationRunner,
     _build_baseline_failure_section,
-    _select_failed_command,
     deferred_baseline_failed_reason,
     final_check_dirty_reason,
+    parse_review_findings,
 )
 from simple_coding_agent.config import RepositoryProfile
-from simple_coding_agent.finalization import AttemptCompletionStore, CompletionStoreError
+from simple_coding_agent.finalization import (
+    AttemptCompletionStore,
+    AttemptFinalizer,
+    CompletionStoreError,
+    FinalizationEffects,
+    FinalizationMode,
+    FinalizeRequest,
+    Held,
+    PublicationState,
+)
 from simple_coding_agent.unpushed_revision import (
     RECOVERY_ALREADY_PUBLISHED,
     RECOVERY_PRESERVED,
@@ -80,7 +86,6 @@ from simple_coding_agent.git_workspace import (
     RebaseConflictError,
     git_failure_detail,
     git_failure_summary,
-    handoff_note_relpath,
 )
 from simple_coding_agent.conflict_attempt import (
     attempt_branch as _conflict_attempt_branch,
@@ -146,6 +151,7 @@ from simple_coding_agent.conflict_attempt import (
     success_details as _conflict_success_details,
 )
 from simple_coding_agent.github_tracker import (
+    FIX_BASELINE,
     MERGE_CONFLICT,
     ROUND_FINISHED,
     Claim,
@@ -155,7 +161,36 @@ from simple_coding_agent.github_tracker import (
     claim_marker_labels,
     ineligibility_reason,
 )
-from simple_coding_agent.model_execution import ModelExecution, ModelExecutionStatus, ModelExecutor, OperatorHandoff, ToolCallRecord, expected_handoff_last_work_commit
+from simple_coding_agent.model_execution import ModelExecution, ModelExecutionStatus, ModelExecutor
+from simple_coding_agent.handoff_note import (
+    OPERATOR_HANDOFF_REASON as _OPERATOR_HANDOFF_REASON,
+    RECOVERED_NOTE_PROVENANCE as _RECOVERED_NOTE_PROVENANCE,
+    build_emergency_handoff_note as _build_emergency_handoff_note,
+    classify_handoff_reason as _classify_handoff_reason,
+    command_failure_detail as _command_failure_detail,
+    emit_handoff_note_events as _emit_handoff_note_events,
+    extract_recovered_handoff_note as _extract_recovered_handoff_note,
+    git_diff_stat as _git_diff_stat,
+    is_operator_request_note as _is_operator_request_note,
+    last_check_call as _last_check_call,
+    main_thread_handoff_invoked as _main_thread_handoff_invoked,
+    parse_handoff_note_fields as _parse_handoff_note_fields,
+    previous_complete_note as _previous_complete_note,
+    read_handoff_note as _read_handoff_note,
+    recovered_note_names_expected_work as _recovered_note_names_expected_work,
+    this_attempt_note_commit_revisions as _this_attempt_note_commit_revisions,
+    validate_handoff_note as _validate_handoff_note,
+)
+from simple_coding_agent.operator_handoff import (
+    ControlOperatorHandoff as _ControlOperatorHandoff,
+    OperatorHandoffControl as OperatorHandoffControl,
+    classify_verdict as _classify_handoff_verdict,
+    handoff_completion_cause as _handoff_completion_cause_core,
+    handoff_owned_by_attempt as _handoff_owned_by_attempt_core,
+    not_fulfilled_reason as _handoff_not_fulfilled_reason,
+    publish_budget_for_snapshot,
+    wire_operator_handoff,
+)
 from simple_coding_agent.contract_events import (
     ContractEventsBuffer,
     command_accepted_detail,
@@ -185,8 +220,23 @@ from simple_coding_agent.recovery import (
     REQUEUE_SOURCE_AUTOMATIC,
     REQUEUE_SOURCE_CONFLICT,
     REQUEUE_SOURCE_HUMAN,
+    ConflictEvidence,
+    HandoffNoteEvidence,
+    ReleaseEvidence,
+    RetryEvidence,
+    SharedRecordEvidence,
+    attempt_marker,
+    dirty_tree_snapshot,
     filter_prompt_comments,
+    final_check_interrupted,
+    infer_conflict_reason,
+    infer_release_outcome,
+    infer_retry_decision,
+    infer_shared_hold,
+    publication_progress,
     requeue_source_for_labels,
+    retained_snapshot,
+    startup_unreadable_snapshot,
 )
 from simple_coding_agent.telemetry import (
     CONTROL_LOCK_TIMEOUT_SECONDS,
@@ -311,92 +361,11 @@ class AttemptEvidence:
     check_not_run_reason: str | None = None
 
 
-#: The handoff-note reason an operator ``handoff now`` request requires.
-_OPERATOR_HANDOFF_REASON = "operator_request"
-
 #: How many offending paths the dirty-tree hold names in its log and status
 #: detail. The full list is whatever ``git status --short`` reports; only
 #: the first few are quoted so the detail stays a one-screen operator hint.
 _DIRTY_PATH_DISPLAY_LIMIT = 5
 
-
-class OperatorHandoffControl(Protocol):
-    """The control boundary a model attempt uses to serve one handoff request."""
-
-    def snapshot(self) -> dict | None: ...
-
-    def mark_delivering(self, request_id: str) -> bool: ...
-
-    def mark_begun(self, request_id: str) -> bool: ...
-
-    def complete(self, request_id: str, detail: str) -> None: ...
-
-    def fail(self, request_id: str, reason: str) -> None: ...
-
-
-def _parse_operator_accepted_at(value: object) -> datetime | None:
-    """Parse a control ``accepted_at`` timestamp for executor windows."""
-
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed
-
-
-class _ControlOperatorHandoff:
-    """Adapt the durable control store to the runner's operator boundary."""
-
-    def __init__(
-        self,
-        store: ControlStore,
-        event_log: Callable[..., None],
-        on_resolved: Callable[[object], None] | None = None,
-    ) -> None:
-        self._store = store
-        self._event_log = event_log
-        self._on_resolved = on_resolved
-
-    def snapshot(self) -> dict | None:
-        return self._store.handoff_snapshot()
-
-    def mark_delivering(self, request_id: str) -> bool:
-        return self._store.mark_handoff_delivering(request_id)
-
-    def mark_begun(self, request_id: str) -> bool:
-        return self._store.mark_handoff_begun(request_id)
-
-    def complete(self, request_id: str, detail: str) -> None:
-        record = self._store.complete_handoff(request_id, detail)
-        if record is None:
-            self._event_log(
-                "operator_handoff_resolution_unknown",
-                f"request={request_id}; the handoff command is no longer recorded",
-                level="WARNING",
-            )
-        elif self._on_resolved is not None:
-            try:
-                self._on_resolved(record)
-            except Exception:
-                pass
-
-    def fail(self, request_id: str, reason: str) -> None:
-        record = self._store.fail_handoff(request_id, reason)
-        if record is None:
-            self._event_log(
-                "operator_handoff_resolution_unknown",
-                f"request={request_id}; the handoff command is no longer recorded",
-                level="WARNING",
-            )
-        elif self._on_resolved is not None:
-            try:
-                self._on_resolved(record)
-            except Exception:
-                pass
 
 
 class AttemptTracker(Protocol):
@@ -537,6 +506,8 @@ class ModelAttemptRunner:
         )
         initial_commits = self._workspace.commits_added(prepared)
         continuation = bool(initial_commits)
+        tolerates_red_baseline = _tolerates_red_baseline(claim.issue, profile)
+        fresh_baseline_tolerated = bool(tolerates_red_baseline and not continuation)
         # A retained branch rebased onto its base can be left with conflict
         # markers for the model to resolve. Setup commands parse every source
         # file, so they must never run against that half-rebased tree; they
@@ -563,7 +534,12 @@ class ModelAttemptRunner:
             )
         else:
             early = self._run_preparation(
-                claim, profile, archive, continuation=continuation, deferred=False
+                claim,
+                profile,
+                archive,
+                continuation=continuation,
+                tolerate_red_baseline=tolerates_red_baseline,
+                deferred=False,
             )
             if isinstance(early, AttemptEvidence):
                 # Setup (or the mandatory baseline) failed before model
@@ -586,18 +562,38 @@ class ModelAttemptRunner:
         # point is carried over from a resumed attempt, not produced by this
         # run. `commits_added` is read again after the model runs to count
         # what this run itself added.
-        # A tolerated red baseline on a continuation is the model's to fix
-        # (it almost always comes from the earlier attempt's own commits), so
-        # the failure rides along in the starting prompt. A red first-attempt
-        # baseline never reaches here: preparation returns early above.
+        # A tolerated red baseline (a continuation, or a fresh fix-baseline
+        # attempt) is the model's to fix, so the failure rides along in the
+        # starting prompt. Any other red first-attempt baseline never reaches
+        # here: preparation returns early above.
+        baseline_tolerated = bool(continuation or tolerates_red_baseline)
         failed_baseline = None
         if (
             preparation is not None
-            and continuation
+            and baseline_tolerated
             and preparation.baseline is not None
             and not preparation.baseline.succeeded
         ):
             failed_baseline = preparation.baseline
+        if failed_baseline is not None and fresh_baseline_tolerated:
+            sources = _red_baseline_tolerance_sources(claim.issue, profile)
+            detail = _command_failure_detail(failed_baseline)
+            source_text = f" ({', '.join(sources)})" if sources else ""
+            self._event_log(
+                "red_baseline_tolerated",
+                f"Fresh attempt starts on a red baseline{source_text}: {detail}",
+                level="WARNING",
+                issue_number=claim.issue.number,
+            )
+            if archive is not None:
+                archive.write_attempt(
+                    {
+                        "red_baseline_tolerated": {
+                            "reason": f"Fresh attempt starts on a red baseline{source_text}: {detail}",
+                            "sources": list(sources),
+                        }
+                    }
+                )
         prompt_body = _build_starting_prompt(
             claim.issue.body,
             self._prompt_comments(claim.issue),
@@ -607,6 +603,7 @@ class ModelAttemptRunner:
             redactions=self._prompt_redactions,
             setup_deferred=setup_deferred,
             baseline=failed_baseline,
+            fresh_baseline_tolerated=fresh_baseline_tolerated,
         )
         self._event_log(
             "model_dispatch_starting",
@@ -932,7 +929,7 @@ class ModelAttemptRunner:
             for event in execution.skill_events
         )
         review_cycles = max(0, review_count - 1)
-        review = ReviewEvidence((), review_cycles)
+        review = _collect_review_evidence(execution, review_count, review_cycles)
         final_check = None
         if execution.status is ModelExecutionStatus.SUCCEEDED and commits and deferred_baseline is None:
             try:
@@ -1017,20 +1014,37 @@ class ModelAttemptRunner:
                 commits = self._workspace.commits_added(prepared)
                 commit_count = len(commits)
         try:
-            decision = self._evaluator.evaluate(
-                setup=preparation.setup,
-                baseline=preparation.baseline,
-                model_status=execution.status,
-                commit_count=commit_count,
-                acceptance_criteria_satisfied=(
-                    review_count > 0 and self._acceptance_criteria_satisfied(claim)
-                ),
-                review=review,
-                final_check=final_check,
-                continuation=continuation,
-                final_check_dirty_paths=final_check_dirty_paths,
-                deferred_baseline_failed=deferred_baseline is not None,
-            )
+            try:
+                decision = self._evaluator.evaluate(
+                    setup=preparation.setup,
+                    baseline=preparation.baseline,
+                    model_status=execution.status,
+                    commit_count=commit_count,
+                    acceptance_criteria_satisfied=(
+                        review_count > 0 and self._acceptance_criteria_satisfied(claim)
+                    ),
+                    review=review,
+                    final_check=final_check,
+                    continuation=continuation,
+                    final_check_dirty_paths=final_check_dirty_paths,
+                    deferred_baseline_failed=deferred_baseline is not None,
+                    tolerate_red_baseline=tolerates_red_baseline,
+                )
+            except TypeError:
+                decision = self._evaluator.evaluate(
+                    setup=preparation.setup,
+                    baseline=preparation.baseline,
+                    model_status=execution.status,
+                    commit_count=commit_count,
+                    acceptance_criteria_satisfied=(
+                        review_count > 0 and self._acceptance_criteria_satisfied(claim)
+                    ),
+                    review=review,
+                    final_check=final_check,
+                    continuation=bool(continuation or tolerates_red_baseline),
+                    final_check_dirty_paths=final_check_dirty_paths,
+                    deferred_baseline_failed=deferred_baseline is not None,
+                )
         except TypeError:
             decision = self._evaluator.evaluate(
                 setup=preparation.setup,
@@ -1231,51 +1245,20 @@ class ModelAttemptRunner:
     def _wire_operator_handoff(self) -> None:
         """Serve the pending operator handoff through this model execution.
 
-        The provider reads the live control snapshot on every poll, so a
-        request accepted during setup is picked up once execution starts;
-        executors without the operator seams (older fakes) are left alone.
+        Delegates to the Operator handoff module: the provider reads the
+        live control snapshot on every poll, so a request accepted during
+        setup is picked up once execution starts; executors without the
+        operator seams (older fakes) are left alone.
         """
 
         control = self._operator_handoff
         if control is None:
             return
-
-        def provider() -> OperatorHandoff | None:
-            try:
-                snapshot = control.snapshot()
-            except Exception:
-                return None
-            if snapshot is None or snapshot.get("acknowledgement") != "accepted":
-                return None
-            request_id = snapshot.get("request_id")
-            accepted_at = _parse_operator_accepted_at(snapshot.get("accepted_at"))
-            if not isinstance(request_id, str) or not request_id or accepted_at is None:
-                return None
-            return OperatorHandoff(request_id=request_id, accepted_at=accepted_at)
-
-        def reporter(event: str, request_id: str) -> None:
-            try:
-                if event == "delivered":
-                    control.mark_delivering(request_id)
-                elif event == "begun":
-                    control.mark_begun(request_id)
-            except Exception as error:
-                self._event_log(
-                    "operator_handoff_report_failed",
-                    f"event={event}; request={request_id}; {_exception_detail(error)}",
-                    level="WARNING",
-                )
-
-        set_provider = getattr(
-            self._model_executor, "set_operator_handoff_provider", None
+        wire_operator_handoff(
+            self._model_executor,
+            control,
+            event_log=self._event_log,
         )
-        if callable(set_provider):
-            set_provider(provider)
-        set_reporter = getattr(
-            self._model_executor, "set_operator_handoff_reporter", None
-        )
-        if callable(set_reporter):
-            set_reporter(reporter)
 
     def _archive_cli_transcripts(
         self, archive: AttemptArchive | None, issue_number: int
@@ -1479,6 +1462,7 @@ class ModelAttemptRunner:
         *,
         continuation: bool,
         deferred: bool,
+        tolerate_red_baseline: bool = False,
     ) -> PreparationEvidence | AttemptEvidence:
         """Run setup and the baseline check once; return early evidence on failure."""
 
@@ -1486,12 +1470,21 @@ class ModelAttemptRunner:
         self._event_log(
             "setup_started", deferral.strip(), level="INFO", issue_number=claim.issue.number
         )
+        baseline_tolerated = bool(continuation or tolerate_red_baseline)
         try:
-            preparation = self._verifier.prepare(
-                profile,
-                self._workspace.working_directory,
-                continuation=continuation,
-            )
+            try:
+                preparation = self._verifier.prepare(
+                    profile,
+                    self._workspace.working_directory,
+                    continuation=continuation,
+                    tolerate_red_baseline=tolerate_red_baseline,
+                )
+            except TypeError:
+                preparation = self._verifier.prepare(
+                    profile,
+                    self._workspace.working_directory,
+                    continuation=baseline_tolerated,
+                )
         except TypeError:
             preparation = self._verifier.prepare(
                 profile,
@@ -1513,7 +1506,7 @@ class ModelAttemptRunner:
                 self._event_log(
                     "baseline_check_failed",
                     _command_failure_detail(preparation.baseline),
-                    level="WARNING" if continuation else "ERROR",
+                    level="WARNING" if baseline_tolerated else "ERROR",
                     issue_number=claim.issue.number,
                 )
             else:
@@ -1523,19 +1516,32 @@ class ModelAttemptRunner:
         if (
             not preparation.setup.succeeded
             or preparation.baseline is None
-            or (not preparation.baseline.succeeded and not continuation)
+            or (not preparation.baseline.succeeded and not baseline_tolerated)
         ):
             try:
-                decision = self._evaluator.evaluate(
-                    setup=preparation.setup,
-                    baseline=preparation.baseline,
-                    model_status=None,
-                    commit_count=0,
-                    acceptance_criteria_satisfied=False,
-                    review=ReviewEvidence((), 0),
-                    final_check=None,
-                    continuation=continuation,
-                )
+                try:
+                    decision = self._evaluator.evaluate(
+                        setup=preparation.setup,
+                        baseline=preparation.baseline,
+                        model_status=None,
+                        commit_count=0,
+                        acceptance_criteria_satisfied=False,
+                        review=ReviewEvidence((), 0),
+                        final_check=None,
+                        continuation=continuation,
+                        tolerate_red_baseline=tolerate_red_baseline,
+                    )
+                except TypeError:
+                    decision = self._evaluator.evaluate(
+                        setup=preparation.setup,
+                        baseline=preparation.baseline,
+                        model_status=None,
+                        commit_count=0,
+                        acceptance_criteria_satisfied=False,
+                        review=ReviewEvidence((), 0),
+                        final_check=None,
+                        continuation=baseline_tolerated,
+                    )
             except TypeError:
                 decision = self._evaluator.evaluate(
                     setup=preparation.setup,
@@ -1848,6 +1854,70 @@ class AgentLifecycle:
             pass
         return record
 
+    def _load_existing_for_replay(
+        self, store: Any, request_id: str
+    ) -> Any:
+        """Return the stored record for one request ID without side effects.
+
+        Centralizes the idempotent-replay lookup the store already enforces:
+        callers check the result to skip live work (GitHub fetch, counter
+        reset, recovery execution) on a retry, then delegate to the store's
+        ``submit_*`` which enforces the identical-payload rule once. Read
+        failures surface as :class:`ControlStoreError`; anything else is
+        never re-applied.
+        """
+
+        from simple_coding_agent.control import ControlStoreError
+
+        try:
+            return store.get_command(request_id)
+        except ControlStoreError:
+            raise
+        except Exception as error:
+            raise ControlStoreError("Control command could not be read") from error
+
+    def submit_registered_command(
+        self, op: str, request_id: str, payload: dict | None = None
+    ) -> CommandRecord:
+        """Submit one registered command through its live handler.
+
+        Generic entry for the command registry: every registered ``op``
+        routes to its ``submit_*`` handler which owns the live-state checks
+        (attempt liveness, recovery holds, eligibility, counters). Pure
+        store commands (``needs_lifecycle is False`` in the registry) bypass
+        the lifecycle in the server and never reach this method; today every
+        command needs live state, so this method covers all eight.
+        """
+
+        from simple_coding_agent.control_registry import get_spec
+
+        spec = get_spec(op)
+        if spec is None:
+            raise KeyError(f"Unknown operation: {op!r}.")
+        payload = payload or {}
+        if op == "stop":
+            return self.submit_stop(request_id)
+        if op == "stop_after":
+            return self.submit_stop_after(request_id, payload.get("after"))
+        if op == "resume":
+            reject_open = bool(payload.get("reject_open_intake", False))
+            if reject_open:
+                return self.submit_resume(request_id, reject_open_intake=True)
+            return self.submit_resume(request_id)
+        if op == "handoff":
+            return self.submit_handoff(request_id)
+        if op == "next_issue":
+            return self.submit_next_issue(request_id, payload.get("issue"))
+        if op == "recovery_retry":
+            return self.submit_recovery_retry(request_id, payload.get("attempt_id"))
+        if op == "recovery_release":
+            return self.submit_recovery_release(
+                request_id, payload.get("attempt_id"), payload.get("saved_at")
+            )
+        if op == "errors_reset":
+            return self.submit_errors_reset(request_id)
+        raise KeyError(f"Unknown operation: {op!r}.")  # pragma: no cover
+
     @property
     def active_issue_number(self) -> int | None:
         """The issue owned by the in-flight attempt, for interruption reporting."""
@@ -2152,12 +2222,7 @@ class AgentLifecycle:
             store = self._control_store
             if not isinstance(request_id, str) or not request_id.strip():
                 return store.submit_next_issue(request_id, issue)
-            try:
-                existing = store.get_command(request_id)
-            except ControlStoreError:
-                raise
-            except Exception as error:
-                raise ControlStoreError("Control command could not be read") from error
+            existing = self._load_existing_for_replay(store, request_id)
             if existing is not None:
                 # Idempotent retry: let the store enforce the
                 # identical-payload rule without touching GitHub, so an
@@ -2253,12 +2318,7 @@ class AgentLifecycle:
         _check_recovery_request_id(request_id)
         with self._control_lock:
             store = self._control_store
-            try:
-                existing = store.get_command(request_id)
-            except ControlStoreError:
-                raise
-            except Exception as error:
-                raise ControlStoreError("Control command could not be read") from error
+            existing = self._load_existing_for_replay(store, request_id)
             if existing is not None:
                 # Idempotent retry: the store enforces the identical-payload
                 # rule; a terminal record is returned without re-executing.
@@ -2345,12 +2405,7 @@ class AgentLifecycle:
         _check_recovery_request_id(request_id)
         with self._control_lock:
             store = self._control_store
-            try:
-                existing = store.get_command(request_id)
-            except ControlStoreError:
-                raise
-            except Exception as error:
-                raise ControlStoreError("Control command could not be read") from error
+            existing = self._load_existing_for_replay(store, request_id)
             if existing is not None:
                 record = store.submit_recovery_release(
                     request_id, parsed_attempt, parsed_saved
@@ -3271,7 +3326,7 @@ class AgentLifecycle:
             )
         try:
             decision, details, note_sha, has_commits = self._infer_retry_decision(
-                checkpoint, claim, prepared
+                checkpoint, claim, prepared, at_startup=False
             )
         except Exception as error:
             return False, (
@@ -3380,88 +3435,35 @@ class AgentLifecycle:
                 " handoff record could not be verified); the hold remains."
                 f" {hold_suffix}"
             )
-        try:
-            self._release(claim, outcome, checkpoint)
-        except Exception as error:
-            return False, (
-                f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" issue release failed ({_exception_detail(error)});"
-                " the hold remains."
-                f" {hold_suffix}"
-            )
-        try:
-            retain_branch = getattr(published, "branch_url", None) is None and (
-                has_commits
-                and (
-                    outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
-                    or (
-                        outcome is AttemptOutcome.INCOMPLETE
-                        and decision.publication_path is PublicationPath.PARTIAL
-                    )
+        retain_branch = (
+            getattr(published, "branch_url", None) is None
+            and has_commits
+            and (
+                outcome is AttemptOutcome.INFRASTRUCTURE_ERROR
+                or (
+                    outcome is AttemptOutcome.INCOMPLETE
+                    and decision.publication_path is PublicationPath.PARTIAL
                 )
             )
-            self._workspace.cleanup(
-                base_branch=profile.base_branch,
-                prepared=prepared,
-                # comment_posted is True here (the unconfirmed path returned
-                # above), so only genuinely unpublished work retains.
-                retain_branch=bool(retain_branch),
-                issue_number=claim.issue.number,
-                attempt_id=attempt_id,
-            )
-            self._observe_and_remember_workspace_dirty(attempt_id)
-        except DirtyWorkspaceError as error:
-            # Cleanup refused to leave the attempt branch while the tree is
-            # dirty: the hold remains with everything preserved for
-            # operator inspection. Unlike the attempt paths this does not
-            # exit the process: recovery retry is an operator command, and
-            # the failed result below already keeps the hold in place.
-            self._emit_workspace_hold(claim.issue.number, error)
-            return False, (
-                f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" local cleanup failed ({_exception_detail(error)});"
-                " the hold remains."
-                f" {hold_suffix}"
-            )
-        except Exception as error:
-            return False, (
-                f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" local cleanup failed ({_exception_detail(error)});"
-                " the hold remains."
-                f" {hold_suffix}"
-            )
-        try:
-            archive = self._archive_for(claim.issue.number, attempt_id)
-            self._commit_finalization(
-                checkpoint,
-                claim.issue.number,
-                prepared.branch,
-                outcome,
-                archive,
-            )
-            self._resolve_pending_handoff(
-                issue_number=claim.issue.number,
-                attempt_id=attempt_id,
+        )
+        result = self._attempt_finalizer(checkpoint, claim=claim).finalize(
+            FinalizeRequest(
                 outcome=outcome,
+                publication=PublicationState(confirmed=True),
                 prepared=prepared,
+                base_branch=profile.base_branch,
+                retain_branch=retain_branch,
+                mode=FinalizationMode.RECOVERY_RETRY,
             )
-        except SystemExit as error:
+        )
+        if isinstance(result, Held):
             return False, (
                 f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" accounting is held ({_exception_detail(error)});"
-                " the hold remains."
-                f" {hold_suffix}"
-            )
-        except Exception as error:
-            return False, (
-                f"recovery retry for attempt {attempt_id} not fulfilled:"
-                f" accounting failed ({_exception_detail(error)});"
-                " the hold remains."
-                f" {hold_suffix}"
+                f" {result.detail}; the hold remains. {hold_suffix}"
             )
         return True, (
             f"recovery retry for attempt {attempt_id} completed;"
-            f" issue #{issue_number} finalized with outcome {outcome.value};"
+            f" issue #{issue_number} finalized with outcome {result.outcome.value};"
             " the hold is cleared"
         )
 
@@ -3615,170 +3617,178 @@ class AgentLifecycle:
                 " the result comment could not be confirmed on GitHub;"
                 " the hold remains and no work was discarded."
             )
-        try:
-            # Plain release only: never add ``round-finished`` here, so the
-            # release never claims a successful handoff. The comment above
-            # already states the actual outcome and the failure.
-            self._tracker.release_attempt(
-                claim.issue.number, "ready-for-agent", claim.assignment.assignee_id
-            )
-        except Exception as error:
-            return False, (
-                f"recovery release for attempt {attempt_id} not fulfilled:"
-                f" issue release failed ({_exception_detail(error)});"
-                " the hold remains and no work was discarded."
-            )
-        try:
-            self._workspace.cleanup(
-                base_branch=profile.base_branch,
-                prepared=prepared,
-                retain_branch=True,
-                issue_number=claim.issue.number,
-                attempt_id=attempt_id,
-            )
-        except Exception as error:
-            return False, (
-                f"recovery release for attempt {attempt_id} not fulfilled:"
-                f" local cleanup failed ({_exception_detail(error)});"
-                " the hold remains and no work was discarded."
-            )
-        try:
-            archive = self._archive_for(claim.issue.number, attempt_id)
-            self._commit_finalization(
-                checkpoint,
-                claim.issue.number,
-                branch,
-                actual_outcome,
-                archive,
-                released=True,
-            )
-            self._resolve_pending_handoff(
-                issue_number=claim.issue.number,
-                attempt_id=attempt_id,
+        result = self._attempt_finalizer(checkpoint, claim=claim).finalize(
+            FinalizeRequest(
                 outcome=actual_outcome,
+                publication=PublicationState(confirmed=True),
                 prepared=prepared,
+                base_branch=profile.base_branch,
+                mode=FinalizationMode.RECOVERY_RELEASE,
             )
-        except SystemExit as error:
+        )
+        if isinstance(result, Held):
             return False, (
                 f"recovery release for attempt {attempt_id} not fulfilled:"
-                f" accounting is held ({_exception_detail(error)});"
-                " the hold remains and no work was discarded."
-            )
-        except Exception as error:
-            return False, (
-                f"recovery release for attempt {attempt_id} not fulfilled:"
-                f" accounting failed ({_exception_detail(error)});"
-                " the hold remains and no work was discarded."
+                f" {result.detail}; the hold remains and no work was discarded."
             )
         return True, (
             f"recovery release for attempt {attempt_id} completed;"
-            f" issue #{issue_number} released with outcome {actual_outcome.value};"
+            f" issue #{issue_number} released with outcome {result.outcome.value};"
             f" retained work secured at {saved_at}; the hold is cleared"
         )
 
-    def _infer_retry_decision(
-        self, checkpoint: AttemptCheckpoint, claim: Claim, prepared: PreparedAttempt
-    ) -> tuple[CompletionDecision, str, str | None, bool]:
-        """Infer the safe republication decision without invoking the model."""
+    def _collect_retry_evidence(
+        self,
+        checkpoint: AttemptCheckpoint,
+        claim: Claim,
+        prepared: PreparedAttempt,
+        *,
+        at_startup: bool,
+    ) -> RetryEvidence:
+        """Gather workspace evidence for retained-attempt retry inference.
 
-        archive = self._archive_for(claim.issue.number, checkpoint.started_at)
+        Impure (workspace, archive, and handoff-note reads); the pure
+        decision lives in :func:`recovery.infer_retry_decision`. Emits the
+        handoff-note validation events so startup reconciliation and
+        recovery retry observe the same validation.
+
+        Startup reconciliation never read commits for an attempt that did
+        not reach model execution (it reports no commits there), while
+        ``recovery retry`` always did; ``at_startup`` keeps that
+        difference.
+        """
+
+        phase = checkpoint.phase
+        reached_model = phase in (
+            AttemptPhase.MODEL_RUNNING,
+            AttemptPhase.PUSHING,
+            AttemptPhase.PUBLISHING,
+        )
+        if at_startup and not reached_model:
+            return RetryEvidence(phase=phase, has_commits=False)
         commits = self._workspace.commits_added(prepared)
         has_commits = bool(commits)
-        if checkpoint.phase is AttemptPhase.MODEL_RUNNING:
-            if commits:
-                if _final_check_was_interrupted(archive):
-                    decision = CompletionDecision(
-                        AttemptOutcome.INFRASTRUCTURE_ERROR,
-                        False,
-                        PublicationPath.PARTIAL,
-                        (
-                            "Final check was interrupted before completing;"
-                            " committed work is preserved on the branch.",
-                        ),
-                    )
-                else:
-                    try:
-                        self._attempt_state.transition(AttemptPhase.PUSHING)
-                        self._event_log(
-                            "attempt_phase_transitioned",
-                            f"phase={AttemptPhase.PUSHING.value}",
-                            level="INFO",
-                            issue_number=claim.issue.number,
-                        )
-                    except AttemptStateError:
-                        pass
-                    decision = CompletionDecision(
-                        AttemptOutcome.INCOMPLETE,
-                        False,
-                        PublicationPath.PARTIAL,
-                        ("Model execution was interrupted; preserved committed work.",),
-                    )
-            else:
-                decision = _infrastructure_decision(
-                    "Model execution was interrupted without commits."
-                )
-            return (decision, decision.reasons[0], None, has_commits)
-        if checkpoint.phase in (AttemptPhase.PUSHING, AttemptPhase.PUBLISHING):
-            note_commit = self._workspace.handoff_note_commit(
-                prepared, claim.issue.number, attempt_id=checkpoint.started_at
+        if phase is AttemptPhase.MODEL_RUNNING:
+            # The archive is read only when it can change the inference.
+            archive = (
+                self._archive_for(claim.issue.number, checkpoint.started_at)
+                if has_commits
+                else None
             )
-            if note_commit is not None:
-                validation = _validate_handoff_note(
-                    note_commit,
-                    commits,
-                    claim.issue.number,
-                    self._workspace.working_directory,
-                    prepared.base_revision,
-                    note_commit_revisions=_this_attempt_note_commit_revisions(
-                        self._workspace,
-                        prepared,
-                        claim.issue.number,
-                        checkpoint.started_at,
-                    ),
-                )
-                _emit_handoff_note_events(
-                    self._event_log, claim.issue.number, validation
-                )
-                if validation.valid:
-                    decision = CompletionDecision(
-                        AttemptOutcome.HANDOFF,
-                        False,
-                        PublicationPath.PARTIAL,
-                        (
-                            "Recovered a previously committed handoff note"
-                            " for publication.",
-                        ),
-                    )
-                    details = _read_handoff_note(
-                        self._workspace.working_directory, claim.issue.number
-                    )
-                    return (decision, details, note_commit.revision, has_commits)
-                # An invalid recovered note is ordinary incomplete work, not
-                # an infrastructure failure: the preserved commits still
-                # publish on the partial path with the validation reason.
-                decision = CompletionDecision(
-                    AttemptOutcome.INCOMPLETE,
-                    False,
-                    PublicationPath.PARTIAL,
-                    (validation.reason,),
-                )
-                return (decision, validation.reason, None, has_commits)
-            decision = CompletionDecision(
-                None,
-                True,
-                PublicationPath.COMPLETE,
-                ("Recovered previously completed local evidence for publication.",),
+            return RetryEvidence(
+                phase=phase,
+                has_commits=has_commits,
+                final_check_interrupted=final_check_interrupted(
+                    archive.read_attempt() if archive is not None else None
+                ),
             )
-            return (decision, decision.reasons[0], None, has_commits)
-        decision = _infrastructure_decision(
-            "Attempt was interrupted before model execution."
+        if not reached_model:
+            return RetryEvidence(phase=phase, has_commits=has_commits)
+        note_commit = self._workspace.handoff_note_commit(
+            prepared, claim.issue.number, attempt_id=checkpoint.started_at
         )
-        return (decision, decision.reasons[0], None, has_commits)
+        if note_commit is None:
+            return RetryEvidence(phase=phase, has_commits=has_commits)
+        validation = _validate_handoff_note(
+            note_commit,
+            commits,
+            claim.issue.number,
+            self._workspace.working_directory,
+            prepared.base_revision,
+            note_commit_revisions=_this_attempt_note_commit_revisions(
+                self._workspace,
+                prepared,
+                claim.issue.number,
+                checkpoint.started_at,
+            ),
+        )
+        _emit_handoff_note_events(self._event_log, claim.issue.number, validation)
+        if validation.valid:
+            note = HandoffNoteEvidence(
+                revision=note_commit.revision,
+                valid=True,
+                details=_read_handoff_note(
+                    self._workspace.working_directory, claim.issue.number
+                ),
+            )
+        else:
+            note = HandoffNoteEvidence(
+                revision=note_commit.revision, valid=False, reason=validation.reason
+            )
+        return RetryEvidence(phase=phase, has_commits=has_commits, note=note)
+
+    def _infer_retry_decision(
+        self,
+        checkpoint: AttemptCheckpoint,
+        claim: Claim,
+        prepared: PreparedAttempt,
+        *,
+        at_startup: bool,
+    ) -> tuple[CompletionDecision, str, str | None, bool]:
+        """Infer the safe republication decision without invoking the model.
+
+        Startup reconciliation and ``recovery retry`` both infer through
+        :func:`recovery.infer_retry_decision`; this method gathers the
+        evidence and performs the side effects the inference requests.
+        Each caller keeps its own effects as they were:
+
+        - startup reports an interrupted final check
+          (``final_check_interrupted``) instead of blaming model execution;
+          retry does not;
+        - the ``MODEL_RUNNING``-with-commits → ``PUSHING`` advance must
+          succeed at startup, while retry ignores a failed transition.
+        """
+
+        evidence = self._collect_retry_evidence(
+            checkpoint, claim, prepared, at_startup=at_startup
+        )
+        inference = infer_retry_decision(evidence)
+        issue_number = claim.issue.number
+        if (
+            at_startup
+            and evidence.phase is AttemptPhase.MODEL_RUNNING
+            and evidence.has_commits
+            and evidence.final_check_interrupted
+        ):
+            # The previous process logged final_check_started but never
+            # finished the check (kill, crash, or container restart).
+            # Report that honestly instead of blaming model execution;
+            # the branch is retained for resume.
+            self._event_log(
+                "final_check_interrupted",
+                "The final check started but never finished; the attempt process "
+                "died mid-check.",
+                level="ERROR",
+                issue_number=issue_number,
+            )
+        if inference.advance_to_pushing:
+            try:
+                self._attempt_state.transition(AttemptPhase.PUSHING)
+            except AttemptStateError:
+                if at_startup:
+                    raise
+            else:
+                self._event_log(
+                    "attempt_phase_transitioned",
+                    f"phase={AttemptPhase.PUSHING.value}",
+                    level="INFO",
+                    issue_number=issue_number,
+                )
+        return (
+            inference.decision,
+            inference.details,
+            inference.note_sha,
+            inference.has_commits,
+        )
 
     def _infer_release_outcome(
         self, checkpoint: AttemptCheckpoint, claim: Claim, prepared: PreparedAttempt
     ) -> tuple[AttemptOutcome, str]:
-        """Infer the actual outcome recorded by ``recovery release``."""
+        """Infer the actual outcome recorded by ``recovery release``.
+
+        Delegates to :func:`recovery.infer_release_outcome`; this method
+        keeps only the workspace reads and validation-event emission.
+        """
 
         try:
             commits = self._workspace.commits_added(prepared)
@@ -3790,6 +3800,7 @@ class AgentLifecycle:
             )
         except Exception:
             note_commit = None
+        note_valid = False
         if note_commit is not None:
             try:
                 validation = _validate_handoff_note(
@@ -3811,34 +3822,15 @@ class AgentLifecycle:
                 _emit_handoff_note_events(
                     self._event_log, claim.issue.number, validation
                 )
-            if validation is not None and validation.valid:
-                return (
-                    AttemptOutcome.HANDOFF,
-                    "The handoff note was committed but finalization never"
-                    f" completed in phase {checkpoint.phase.value}; the handoff"
-                    " is recorded as not fulfilled (not a successful handoff),"
-                    " and the retained branch is not published as a success.",
-                )
-        if commits:
-            return (
-                AttemptOutcome.INCOMPLETE,
-                "Local work was preserved on the branch but finalization never"
-                f" completed in phase {checkpoint.phase.value}; the operator"
-                " secured the retained work and released the attempt.",
+            note_valid = bool(validation is not None and validation.valid)
+        inference = infer_release_outcome(
+            ReleaseEvidence(
+                phase=checkpoint.phase,
+                has_commits=bool(commits),
+                note_valid=note_valid,
             )
-        if checkpoint.phase in (AttemptPhase.CLAIMED, AttemptPhase.SETUP):
-            return (
-                AttemptOutcome.INFRASTRUCTURE_ERROR,
-                "The attempt was interrupted before model execution produced"
-                f" commits (phase {checkpoint.phase.value}); the operator"
-                " secured the retained state and released the attempt.",
-            )
-        return (
-            AttemptOutcome.INFRASTRUCTURE_ERROR,
-            "Finalization was interrupted before its completion boundary"
-            f" (phase {checkpoint.phase.value}); the operator secured the"
-            " retained work and released the attempt.",
         )
+        return (inference.outcome, inference.reason)
 
     def _confirm_release_comment(
         self, claim: Claim, marker: str, body: str, attempt_id: str, *, requeue_source: str = "human"
@@ -3914,41 +3906,39 @@ class AgentLifecycle:
         try:
             fresh = self._tracker.fetch_issue(checkpoint.issue_number)
         except Exception as error:
-            return (
-                "remote issue state is ambiguous"
-                f" ({_exception_detail(error)}); the retry must not replay"
-                " a side effect it cannot verify."
+            return infer_conflict_reason(
+                ConflictEvidence(
+                    issue_number=checkpoint.issue_number,
+                    fetch_error=_exception_detail(error),
+                )
             )
         if fresh is None:
-            return (
-                f"issue #{checkpoint.issue_number} is unavailable on GitHub;"
-                " the retry must not replay a side effect it cannot verify."
+            return infer_conflict_reason(
+                ConflictEvidence(
+                    issue_number=checkpoint.issue_number, missing=True
+                )
             )
         try:
             self_assigned = bool(self._tracker.is_self_assigned(fresh))
         except Exception as error:
-            return (
-                "remote assignment is ambiguous"
-                f" ({_exception_detail(error)}); the retry must not replay"
-                " a side effect it cannot verify."
+            return infer_conflict_reason(
+                ConflictEvidence(
+                    issue_number=checkpoint.issue_number,
+                    assignment_error=_exception_detail(error),
+                )
             )
         if not self_assigned:
-            holders = ", ".join(getattr(fresh, "assignee_logins", ()) or ())
+            holders = tuple(getattr(fresh, "assignee_logins", ()) or ())
             marker_detail = _foreign_marker_detail(
                 getattr(self._tracker, "worker_id", ""), fresh
             )
-            if holders:
-                return (
-                    f"issue #{checkpoint.issue_number} shows conflicting"
-                    f" assignment changes (assigned to another assignee:"
-                    f" {holders}{marker_detail}); the retry"
-                    " must not overwrite them and requires operator repair."
+            return infer_conflict_reason(
+                ConflictEvidence(
+                    issue_number=checkpoint.issue_number,
+                    self_assigned=False,
+                    holders=holders,
+                    foreign_marker=marker_detail,
                 )
-            return (
-                f"issue #{checkpoint.issue_number} shows conflicting"
-                " assignment changes (it is assigned to another assignee,"
-                f" no longer this agent{marker_detail}); the"
-                " retry must not overwrite them and requires operator repair."
             )
         return None
 
@@ -3971,17 +3961,10 @@ class AgentLifecycle:
     ) -> str | None:
         """Detect a shared handoff record that blocks a recovery retry.
 
-        Returns a hold reason, or ``None`` when no shared record blocks the
-        retry. Publishers without the ``find_handoff_record`` seam (older
-        test doubles) skip the check. An unreadable remote state, an
-        unparseable (or unsupported) record, a record naming a different
-        issue or repository, or a record owned by a newer attempt all hold
-        the retry: an older retained checkpoint never overwrites a newer
-        shared record and is never treated as published merely because its
-        own record was superseded. A record naming this attempt while the
-        inferred outcome is not a handoff likewise holds: a confirmed
-        handoff is never changed into another outcome. Anything else (no
-        remote record, or an older record this retry may update) proceeds.
+        Delegates to :func:`recovery.infer_shared_hold`; this method keeps
+        only the publisher-seam fetch and the record parse. Publishers
+        without the ``find_handoff_record`` seam (older test doubles) skip
+        the check.
         """
 
         seam = self._shared_record_seam()
@@ -3989,45 +3972,33 @@ class AgentLifecycle:
             return None
         github, repository = seam
         find = getattr(github, "find_handoff_record", None)
+        base = SharedRecordEvidence(
+            issue_number=issue_number,
+            attempt_id=attempt_id,
+            repository=repository,
+            outcome=outcome,
+        )
         try:
             existing = find(repository, issue_number)
         except Exception as error:
-            return (
-                "shared handoff record is ambiguous"
-                f" ({_exception_detail(error)}); the retry must not replay"
-                " a side effect it cannot verify."
+            return infer_shared_hold(
+                replace(base, fetch_error=_exception_detail(error))
             )
         if existing is None:
-            # No remote record: the migration path creates it on republication.
-            return None
+            return infer_shared_hold(replace(base, record_missing=True))
         from simple_coding_agent.handoff_record import parse_handoff_record
 
         parsed = parse_handoff_record(getattr(existing, "body", "") or "")
         if parsed is None:
-            return (
-                "shared handoff record is unreadable; it is left untouched"
-                " and the retry requires operator repair."
+            return infer_shared_hold(replace(base, record_unreadable=True))
+        return infer_shared_hold(
+            replace(
+                base,
+                record_issue_number=parsed.issue_number,
+                record_repository=parsed.repository,
+                record_attempt_id=parsed.attempt_id,
             )
-        if parsed.issue_number != issue_number or parsed.repository != repository:
-            return (
-                "shared handoff record names a different issue or repository;"
-                " the retry requires operator repair."
-            )
-        from simple_coding_agent import recovery as recovery_module
-
-        if recovery_module.attempt_id_greater(parsed.attempt_id, attempt_id):
-            return (
-                "a newer attempt already owns the shared handoff record;"
-                " the older retained attempt must not overwrite it and is"
-                " not treated as published."
-            )
-        if parsed.attempt_id == attempt_id and outcome is not AttemptOutcome.HANDOFF:
-            return (
-                "the shared handoff record already confirms a handoff for"
-                " this attempt; the retry must not change it into another"
-                " outcome and requires operator repair."
-            )
-        return None
+        )
 
     def _confirm_shared_handoff_for_retry(
         self, issue_number: int, attempt_id: str, note_sha: str | None = None
@@ -4069,13 +4040,12 @@ class AgentLifecycle:
     def _recovery_snapshot_locked(
         self, checkpoint: AttemptCheckpoint | None
     ) -> dict | None:
-        """Build the status ``recovery`` section (caller holds the lock)."""
+        """Build the status ``recovery`` section (caller holds the lock).
 
-        from simple_coding_agent.recovery import (
-            describe_hold,
-            release_next_action,
-            retry_next_action,
-        )
+        Delegates dict assembly to :mod:`recovery` snapshot builders; this
+        method keeps only the evidence reads (startup hold, dirty state,
+        ledger outcome, publication progress).
+        """
 
         if checkpoint is None:
             if self._startup_hold_detail is not None:
@@ -4089,50 +4059,17 @@ class AgentLifecycle:
                     reason += " The working tree is also dirty" + (
                         suffix if suffix else "."
                     )
-                return {
-                    "attempt_id": None,
-                    "issue_number": None,
-                    "phase": None,
-                    "outcome": None,
-                    "branch": None,
-                    "workspace": str(self._workspace.working_directory),
-                    "workspace_dirty": workspace_dirty,
-                    "checkpoint": False,
-                    "publication": {
-                        "phase": None,
-                        "comment_confirmed": None,
-                        "pull_request": None,
-                    },
-                    "hold_reason": reason,
-                    "next_action": (
-                        "Repair or remove the unreadable state file described"
-                        " in the hold reason; intake resumes automatically"
-                        " once it reads cleanly."
-                    ),
-                }
+                return startup_unreadable_snapshot(
+                    workspace=str(self._workspace.working_directory),
+                    workspace_dirty=workspace_dirty,
+                    reason=reason,
+                )
             if not self._workspace_is_dirty():
                 return None
-            reason = self._dirty_tree_detail()
-            return {
-                "attempt_id": None,
-                "issue_number": None,
-                "phase": None,
-                "outcome": None,
-                "branch": None,
-                "workspace": str(self._workspace.working_directory),
-                "workspace_dirty": True,
-                "checkpoint": False,
-                "publication": {
-                    "phase": None,
-                    "comment_confirmed": None,
-                    "pull_request": None,
-                },
-                "hold_reason": reason,
-                "next_action": (
-                    "Inspect the working tree and repair or remove the"
-                    " unexplained changes before intake can resume."
-                ),
-            }
+            return dirty_tree_snapshot(
+                workspace=str(self._workspace.working_directory),
+                reason=self._dirty_tree_detail(),
+            )
         hold = self._recovery_hold_locked(checkpoint)
         if hold is None and not self._recovering:
             return None
@@ -4147,75 +4084,59 @@ class AgentLifecycle:
             except Exception:
                 outcome = None
         publication = self._publication_progress_locked(checkpoint)
-        if self._recovering:
-            next_action = (
-                "Wait for startup reconciliation to finish; do not run recovery"
-                " commands while it is still running."
-            )
-        elif outcome is not None:
-            next_action = (
-                "The attempt is finalized in the ledger; wait for the leftover"
-                " checkpoint to be removed on the next intake cycle."
-            )
-        else:
-            next_action = retry_next_action(checkpoint.started_at)
-        return {
-            "attempt_id": checkpoint.started_at,
-            "issue_number": checkpoint.issue_number,
-            "phase": checkpoint.phase.value,
-            "outcome": outcome,
-            "branch": checkpoint.branch,
-            "workspace": str(self._workspace.working_directory),
-            "workspace_dirty": self._workspace_is_dirty(),
-            "checkpoint": True,
-            "publication": publication,
-            "hold_reason": describe_hold(
-                issue_number=checkpoint.issue_number,
-                attempt_id=checkpoint.started_at,
-                phase=checkpoint.phase.value,
-                reason=reason,
-            ),
-            "next_action": next_action
-            if self._recovering or outcome is not None
-            else f"{next_action} {release_next_action()}",
-        }
+        return retained_snapshot(
+            attempt_id=checkpoint.started_at,
+            issue_number=checkpoint.issue_number,
+            phase=checkpoint.phase.value,
+            outcome=outcome,
+            branch=checkpoint.branch,
+            workspace=str(self._workspace.working_directory),
+            workspace_dirty=self._workspace_is_dirty(),
+            publication=publication,
+            hold_reason=reason,
+            recovering=self._recovering,
+            finalized=outcome is not None,
+        )
 
     def _publication_progress_locked(
         self, checkpoint: AttemptCheckpoint
     ) -> dict:
-        """Best-effort confirmed publication progress for status (read-only)."""
+        """Best-effort confirmed publication progress for status (read-only).
 
-        from simple_coding_agent.recovery import attempt_marker
+        Shape lives in :func:`recovery.publication_progress`; this method
+        keeps only the GitHub lookups.
+        """
 
-        progress: dict = {
-            "phase": checkpoint.phase.value,
-            "comment_confirmed": None,
-            "pull_request": None,
-        }
+        comment_confirmed: bool | None = None
+        pull_request: dict | None = None
         github = getattr(self._publisher, "_github", None)
         repository = getattr(self._publisher, "_repository", None) or self._repository
         find_comment = getattr(github, "find_attempt_comment", None)
         if callable(find_comment):
             try:
-                progress["comment_confirmed"] = bool(
+                comment_confirmed = bool(
                     find_comment(
                         repository, checkpoint.issue_number, attempt_marker(checkpoint.started_at)
                     )
                 )
             except Exception:
-                progress["comment_confirmed"] = None
+                comment_confirmed = None
         find_pr = getattr(github, "find_pull_request", None)
         if callable(find_pr):
             try:
                 existing = find_pr(repository, checkpoint.branch)
                 if existing is not None:
-                    progress["pull_request"] = {
+                    pull_request = {
                         "number": getattr(existing, "number", None),
                         "url": getattr(existing, "url", None),
                     }
             except Exception:
-                progress["pull_request"] = None
-        return progress
+                pull_request = None
+        return publication_progress(
+            checkpoint.phase.value,
+            comment_confirmed=comment_confirmed,
+            pull_request=pull_request,
+        )
 
     def _is_self_assignment(self, found: TrackerIssue) -> bool:
         """Whether a revalidated target is assigned to this agent itself.
@@ -4680,12 +4601,7 @@ class AgentLifecycle:
             raise ControlStoreError("Operator control is not configured")
         with self._control_lock:
             store = self._control_store
-            try:
-                existing = store.get_command(request_id)
-            except ControlStoreError:
-                raise
-            except Exception as error:
-                raise ControlStoreError("Control command could not be read") from error
+            existing = self._load_existing_for_replay(store, request_id)
             if existing is not None:
                 return self._record_command_commit(store.submit_errors_reset(request_id))
             previous_count = self._consecutive_error_count_or_none()
@@ -5220,36 +5136,14 @@ class AgentLifecycle:
         methods. Caller holds the control lock.
         """
 
-        from simple_coding_agent.recovery import (
-            describe_hold,
-            release_next_action,
-            retry_next_action,
-        )
-
         if checkpoint is None:
             if self._startup_hold_detail is None:
                 return None
-            return {
-                "attempt_id": None,
-                "issue_number": None,
-                "phase": None,
-                "outcome": None,
-                "branch": None,
-                "workspace": str(self._workspace.working_directory),
-                "workspace_dirty": None,
-                "checkpoint": False,
-                "publication": {
-                    "phase": None,
-                    "comment_confirmed": None,
-                    "pull_request": None,
-                },
-                "hold_reason": self._startup_hold_detail,
-                "next_action": (
-                    "Repair or remove the unreadable state file described"
-                    " in the hold reason; intake resumes automatically"
-                    " once it reads cleanly."
-                ),
-            }
+            return startup_unreadable_snapshot(
+                workspace=str(self._workspace.working_directory),
+                workspace_dirty=None,
+                reason=self._startup_hold_detail,
+            )
         hold = self._recovery_hold_network_free(checkpoint)
         if hold is None and not self._recovering:
             return None
@@ -5265,54 +5159,34 @@ class AgentLifecycle:
                 outcome = None
         remembered = self._observed_publication.get(checkpoint.started_at)
         if remembered is not None:
-            publication = {
-                "phase": remembered.get("phase")
+            publication = publication_progress(
+                remembered.get("phase")
                 if remembered.get("phase") is not None
                 else checkpoint.phase.value,
-                "comment_confirmed": remembered.get("comment_confirmed"),
-                "pull_request": copy.deepcopy(remembered.get("pull_request"))
+                comment_confirmed=remembered.get("comment_confirmed"),
+                pull_request=copy.deepcopy(remembered.get("pull_request"))
                 if remembered.get("pull_request") is not None
                 else None,
-            }
-        else:
-            publication = {
-                "phase": checkpoint.phase.value,
-                "comment_confirmed": None,
-                "pull_request": None,
-            }
-        workspace_dirty = self._observed_workspace_dirty.get(checkpoint.started_at)
-        if self._recovering:
-            next_action = (
-                "Wait for startup reconciliation to finish; do not run recovery"
-                " commands while it is still running."
-            )
-        elif outcome is not None:
-            next_action = (
-                "The attempt is finalized in the ledger; wait for the leftover"
-                " checkpoint to be removed on the next intake cycle."
             )
         else:
-            next_action = retry_next_action(checkpoint.started_at)
-        return {
-            "attempt_id": checkpoint.started_at,
-            "issue_number": checkpoint.issue_number,
-            "phase": checkpoint.phase.value,
-            "outcome": outcome,
-            "branch": checkpoint.branch,
-            "workspace": str(self._workspace.working_directory),
-            "workspace_dirty": workspace_dirty,
-            "checkpoint": True,
-            "publication": publication,
-            "hold_reason": describe_hold(
-                issue_number=checkpoint.issue_number,
-                attempt_id=checkpoint.started_at,
-                phase=checkpoint.phase.value,
-                reason=reason,
-            ),
-            "next_action": next_action
-            if self._recovering or outcome is not None
-            else f"{next_action} {release_next_action()}",
-        }
+            publication = publication_progress(
+                checkpoint.phase.value,
+                comment_confirmed=None,
+                pull_request=None,
+            )
+        return retained_snapshot(
+            attempt_id=checkpoint.started_at,
+            issue_number=checkpoint.issue_number,
+            phase=checkpoint.phase.value,
+            outcome=outcome,
+            branch=checkpoint.branch,
+            workspace=str(self._workspace.working_directory),
+            workspace_dirty=self._observed_workspace_dirty.get(checkpoint.started_at),
+            publication=publication,
+            hold_reason=reason,
+            recovering=self._recovering,
+            finalized=outcome is not None,
+        )
 
     def _poll_sleep_seconds(self) -> float:
         """This idle cycle's poll sleep: uniform within ±20% of the interval.
@@ -5697,98 +5571,23 @@ class AgentLifecycle:
                 comment_posted = False
             raise
         finally:
-            # Durable completion boundary: the attempt is finalized only when
-            # its outcome is published (confirmed comment), the issue is
-            # released, and local cleanup is durable. Anything short of that
-            # keeps the checkpoint, branch, and entire working tree —
-            # including dirty and untracked work — for recovery or inspection.
-            # Cleanup itself never deletes branches, and deletes files only
-            # for reproducible artifacts the attempt branch ignored but the
-            # base branch exposes as untracked; unexplained work is preserved.
-            # A failed operator handoff holds the same boundary: the result
-            # comment is already published truthfully, but the issue stays
-            # assigned and the checkpoint, branch, and working tree stay
-            # retained for `recovery retry` or `recovery release` instead of
-            # finalizing. The hold is checked before release and again before
-            # the ledger commit, so slow remote steps cannot slip a deadline
-            # past the verdict.
-            hold = comment_posted and self._hold_failed_handoff(
-                issue_number=claim.issue.number,
-                attempt_id=checkpoint.started_at,
-                outcome=outcome,
+            # The durable completion boundary lives in one module
+            # (``simple_coding_agent.finalization.AttemptFinalizer``):
+            # first handoff hold check, release, cleanup, second hold
+            # check, ledger commit, handoff resolution. Anything short of
+            # finalized keeps the checkpoint, branch, and working tree for
+            # recovery or inspection.
+            self._finalize_live_attempt(
+                claim=claim,
+                checkpoint=checkpoint,
                 prepared=prepared,
+                outcome=outcome,
+                comment_posted=comment_posted,
+                retain_branch=retain_branch,
+                profile=profile,
                 publication_started_at=publication_started_at,
+                archive=archive,
             )
-            released = False
-            try:
-                if comment_posted and not hold:
-                    self._release(claim, outcome, checkpoint)
-                    released = True
-            finally:
-                cleanup_ok = prepared is None
-                try:
-                    if prepared is not None and not hold:
-                        self._workspace.cleanup(
-                            base_branch=profile.base_branch if profile is not None else "main",
-                            prepared=prepared,
-                            retain_branch=retain_branch or not comment_posted,
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                        )
-                        cleanup_ok = True
-                        self._observe_and_remember_workspace_dirty(
-                            checkpoint.started_at
-                        )
-                except DirtyWorkspaceError as error:
-                    # Cleanup refused to leave the attempt branch while the
-                    # tree is dirty: hold intake with everything preserved
-                    # for operator inspection instead of carrying uncommitted
-                    # work onto the base or claiming further issues.
-                    self._hold_dirty_workspace(claim.issue.number, error)
-                finally:
-                    if comment_posted and released and cleanup_ok and not hold:
-                        # Publication already confirmed (comment posted) before
-                        # release began: only the whole-command budget still
-                        # applies, not the concluded publication window.
-                        # Cleanup has checked the base back out, so the note
-                        # is not re-read from the tree: the check before
-                        # release already validated it on the attempt's tree.
-                        hold = self._hold_failed_handoff(
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                            outcome=outcome,
-                            prepared=None,
-                            publication_started_at=publication_started_at,
-                            check_allowance=False,
-                        )
-                    if comment_posted and released and cleanup_ok and not hold:
-                        self._commit_finalization(
-                            checkpoint, claim.issue.number, prepared.branch
-                            if prepared is not None else f"agent/issue-{claim.issue.number}",
-                            outcome, archive,
-                        )
-                        self._resolve_pending_handoff(
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                            outcome=outcome,
-                            prepared=None,  # tree already cleaned up
-                            publication_started_at=publication_started_at,
-                            check_allowance=False,
-                        )
-                    else:
-                        self._event_log(
-                            "attempt_finalization_held",
-                            "Publication, release, or cleanup is unconfirmed, or a failed"
-                            " operator handoff owns this attempt; the branch, "
-                            "checkpoint, and working tree are preserved for recovery.",
-                            level="WARNING",
-                            issue_number=claim.issue.number,
-                        )
-                    # The attempt's processing is finished (finalized or held
-                    # for recovery); a later resume sees a retained checkpoint
-                    # here instead of an active attempt.
-                    with self._control_lock:
-                        self._attempt_processing = False
         self._active_issue_number = None
         return LifecycleResult(LifecycleStatus.ATTEMPTED, outcome)
 
@@ -6184,10 +5983,11 @@ class AgentLifecycle:
     def _handoff_publish_budget(self) -> float | None:
         """Bound one publication call by the pending handoff's remaining budget.
 
-        Returns ``min(120, 360 - elapsed-since-acceptance)`` seconds, clamped
-        at zero, while an operator handoff is accepted; otherwise None, keeping
-        the publisher's configured timeout. The budget is anchored at the
-        original acceptance stored in control, so a restart never renews it.
+        Delegates to the Operator handoff module; see
+        ``publish_budget_for_snapshot``. Returns ``min(120, 360 -
+        elapsed-since-acceptance)`` seconds, clamped at zero, while an
+        operator handoff is accepted; otherwise None, keeping the
+        publisher's configured timeout.
         """
 
         store = self._control_store
@@ -6197,15 +5997,7 @@ class AgentLifecycle:
             snapshot = store.handoff_snapshot()
         except (ControlStoreError, RuntimeError, OSError):
             return None
-        if snapshot is None or snapshot.get("acknowledgement") != "accepted":
-            return None
-        accepted_at = _parse_operator_accepted_at(snapshot.get("accepted_at"))
-        if accepted_at is None:
-            return None
-        remaining = HANDOFF_ABSOLUTE_DEADLINE_SECONDS - (
-            self._clock() - accepted_at
-        ).total_seconds()
-        return max(0.0, min(float(HANDOFF_PUBLICATION_ALLOWANCE_SECONDS), remaining))
+        return publish_budget_for_snapshot(snapshot, self._clock())
 
     def _publish_bounded(self, request: PublicationRequest):
         """Publish, bounding the call by the pending handoff's remaining budget."""
@@ -6242,36 +6034,17 @@ class AgentLifecycle:
         """
 
         note_valid, note_why = self._check_operator_note(issue_number, prepared)
-        if outcome is not AttemptOutcome.HANDOFF:
-            return f"the attempt finalized with the ordinary outcome {outcome.value}"
-        if snapshot.get("begun") is not True:
-            return "model execution never began the handoff skill"
-        if not note_valid:
-            return f"the committed handoff note is not a valid operator note ({note_why})"
-        now = self._clock()
-        accepted_at = _parse_operator_accepted_at(snapshot.get("accepted_at"))
-        if accepted_at is None:
-            return (
-                "the original acceptance time is unavailable, so the"
-                " 360-second budget cannot be verified"
-            )
-        if (now - accepted_at).total_seconds() > HANDOFF_ABSOLUTE_DEADLINE_SECONDS:
-            return (
-                "the 360-second budget from acceptance elapsed before"
-                " publication, release, and cleanup finished"
-                f" (accepted {snapshot.get('accepted_at')})"
-            )
-        if (
-            check_allowance
-            and publication_started_at is not None
-            and (now - publication_started_at).total_seconds()
-            > HANDOFF_PUBLICATION_ALLOWANCE_SECONDS
-        ):
-            return (
-                "publication was not confirmed within 120 seconds after"
-                " the valid local handoff"
-            )
-        return None
+        return _handoff_completion_cause_core(
+            snapshot,
+            outcome_value=outcome.value,
+            handoff_outcome_value=AttemptOutcome.HANDOFF.value,
+            note_valid=note_valid,
+            note_why=note_why,
+            begun=snapshot.get("begun") is True,
+            publication_started_at=publication_started_at,
+            now=self._clock(),
+            check_allowance=check_allowance,
+        )
 
     def _handoff_owned_by_attempt(self, attempt_id: str) -> bool:
         """Whether the tracked handoff failure was recorded for this attempt.
@@ -6292,8 +6065,9 @@ class AgentLifecycle:
             return False
         if snapshot is None or snapshot.get("acknowledgement") != "not fulfilled":
             return False
-        detail = snapshot.get("detail")
-        return isinstance(detail, str) and f"of attempt {attempt_id}." in detail
+        return _handoff_owned_by_attempt_core(
+            snapshot.get("detail"), attempt_id
+        )
 
     def _hold_failed_handoff(
         self,
@@ -6334,40 +6108,39 @@ class AgentLifecycle:
             return False
         if snapshot is None:
             return False
-        acknowledgement = snapshot.get("acknowledgement")
-        if acknowledgement == "completed":
-            return False
         request_id = snapshot.get("request_id")
         if not isinstance(request_id, str) or not request_id:
             return False
-        if acknowledgement != "accepted":
-            if acknowledgement != "not fulfilled":
-                return False
-            return self._handoff_owned_by_attempt(attempt_id)
-        cause = self._handoff_completion_cause(
-            snapshot,
-            issue_number=issue_number,
-            outcome=outcome,
-            prepared=prepared,
-            publication_started_at=publication_started_at,
-            check_allowance=check_allowance,
+        acknowledgement = snapshot.get("acknowledgement")
+        cause = (
+            self._handoff_completion_cause(
+                snapshot,
+                issue_number=issue_number,
+                outcome=outcome,
+                prepared=prepared,
+                publication_started_at=publication_started_at,
+                check_allowance=check_allowance,
+            )
+            if acknowledgement == "accepted"
+            else None
         )
-        if cause is None:
+        verdict = _classify_handoff_verdict(
+            acknowledgement,
+            completion_cause=cause,
+            owned_by_attempt=_handoff_owned_by_attempt_core(
+                snapshot.get("detail"), attempt_id
+            ),
+        )
+        if verdict != "hold":
             return False
-        resolved_hold = store.fail_handoff(
-            request_id,
-            f"Operator handoff {request_id} is not fulfilled: {cause}; the"
-            " branch, checkpoint, and working tree are retained for recovery"
-            f" of attempt {attempt_id}.",
-        )
-        if resolved_hold is not None:
-            self._emit_command_resolved(resolved_hold)
-        self._event_log(
-            "operator_handoff_not_fulfilled",
-            f"request={request_id}; {cause}",
-            level="WARNING",
-            issue_number=issue_number,
-        )
+        if cause is not None:
+            self._record_handoff_not_fulfilled(
+                store,
+                request_id,
+                cause,
+                attempt_id=attempt_id,
+                issue_number=issue_number,
+            )
         return True
 
     def _resolve_pending_handoff(
@@ -6413,10 +6186,13 @@ class AgentLifecycle:
         if snapshot is None:
             return None
         acknowledgement = snapshot.get("acknowledgement")
-        if acknowledgement == "completed":
-            return True
         if acknowledgement != "accepted":
-            return False if acknowledgement == "not fulfilled" else None
+            # Already terminal (or not a handoff): report it untouched, so
+            # crash replays and recovery retries resolve at most once.
+            verdict = _classify_handoff_verdict(
+                acknowledgement, completion_cause=None, owned_by_attempt=False
+            )
+            return None if verdict is None else verdict == "owned"
         request_id = snapshot.get("request_id")
         if not isinstance(request_id, str) or not request_id:
             return None
@@ -6428,7 +6204,10 @@ class AgentLifecycle:
             publication_started_at=publication_started_at,
             check_allowance=check_allowance,
         )
-        if cause is None:
+        verdict = _classify_handoff_verdict(
+            acknowledgement, completion_cause=cause, owned_by_attempt=False
+        )
+        if verdict == "owned":
             resolved_complete = store.complete_handoff(
                 request_id,
                 f"operator handoff fulfilled for issue #{issue_number}: a valid"
@@ -6444,12 +6223,29 @@ class AgentLifecycle:
                 issue_number=issue_number,
             )
             return True
-        hold_suffix = f" of attempt {attempt_id}" if attempt_id else ""
+        self._record_handoff_not_fulfilled(
+            store,
+            request_id,
+            cause or "",
+            attempt_id=attempt_id,
+            issue_number=issue_number,
+        )
+        return False
+
+    def _record_handoff_not_fulfilled(
+        self,
+        store: ControlStore,
+        request_id: str,
+        cause: str,
+        *,
+        attempt_id: str | None,
+        issue_number: int,
+    ) -> None:
+        """Mark the accepted handoff ``not fulfilled`` for this attempt's hold."""
+
         resolved_hold = store.fail_handoff(
             request_id,
-            f"Operator handoff {request_id} is not fulfilled: {cause}; the"
-            " branch, checkpoint, and working tree are retained for recovery"
-            f"{hold_suffix}.",
+            _handoff_not_fulfilled_reason(request_id, cause, attempt_id=attempt_id),
         )
         if resolved_hold is not None:
             self._emit_command_resolved(resolved_hold)
@@ -6459,7 +6255,6 @@ class AgentLifecycle:
             level="WARNING",
             issue_number=issue_number,
         )
-        return False
 
     def _check_operator_note(
         self, issue_number: int, prepared: PreparedAttempt | None
@@ -6502,8 +6297,9 @@ class AgentLifecycle:
             text = _read_handoff_note(working_directory, issue_number)
         except Exception as error:
             return False, f"the handoff note could not be read ({_exception_detail(error)})"
-        fields = _parse_handoff_note_fields(text if isinstance(text, str) else "")
-        if fields.get("reason") != _OPERATOR_HANDOFF_REASON:
+        text = text if isinstance(text, str) else ""
+        if not _is_operator_request_note(text):
+            fields = _parse_handoff_note_fields(text)
             return (
                 False,
                 f"the note cites reason {fields.get('reason')!r} instead of"
@@ -6684,52 +6480,144 @@ class AgentLifecycle:
             issue_number=issue_number,
         )
 
-    def _commit_finalization(
+    def _finalize_live_attempt(
         self,
-        checkpoint: object,
-        issue_number: int,
-        branch: str,
+        *,
+        claim: Claim,
+        checkpoint: AttemptCheckpoint,
+        prepared: PreparedAttempt | None,
+        outcome: AttemptOutcome,
+        comment_posted: bool,
+        retain_branch: bool,
+        profile: RepositoryProfile | None,
+        publication_started_at: datetime | None,
+        archive: AttemptArchive | None,
+    ) -> None:
+        try:
+            result = self._attempt_finalizer(checkpoint, claim=claim, archive=archive).finalize(
+                FinalizeRequest(
+                    outcome=outcome,
+                    publication=PublicationState(comment_posted, publication_started_at),
+                    prepared=prepared,
+                    base_branch=profile.base_branch if profile is not None else "main",
+                    retain_branch=retain_branch,
+                )
+            )
+            if isinstance(result, Held) and result.error is not None:
+                raise result.error
+        finally:
+            with self._control_lock:
+                self._attempt_processing = False
+
+    def _attempt_finalizer(
+        self,
+        checkpoint: AttemptCheckpoint,
+        *,
+        claim: Claim | None = None,
+        archive: AttemptArchive | None = None,
+    ) -> AttemptFinalizer:
+        issue_number = checkpoint.issue_number
+        attempt_id = checkpoint.started_at
+
+        def release(outcome: AttemptOutcome, mode: FinalizationMode) -> None:
+            assert claim is not None
+            if mode is FinalizationMode.RECOVERY_RELEASE:
+                # Plain release does not advertise a successful handoff.
+                self._tracker.release_attempt(
+                    issue_number, "ready-for-agent", claim.assignment.assignee_id
+                )
+            else:
+                self._release(claim, outcome, checkpoint)
+
+        def cleanup(
+            prepared: PreparedAttempt, base_branch: str, retain_branch: bool, mode: FinalizationMode
+        ) -> None:
+            self._workspace.cleanup(
+                base_branch=base_branch,
+                prepared=prepared,
+                retain_branch=retain_branch,
+                issue_number=issue_number,
+                attempt_id=attempt_id,
+            )
+            if mode is not FinalizationMode.RECOVERY_RELEASE:
+                self._observe_and_remember_workspace_dirty(attempt_id)
+
+        def workspace_held(error: DirtyWorkspaceError, mode: FinalizationMode) -> None:
+            if mode is FinalizationMode.NORMAL:
+                self._hold_dirty_workspace(issue_number, error)
+            elif mode is FinalizationMode.RECOVERY_RETRY:
+                self._emit_workspace_hold(issue_number, error)
+
+        def write_outcome(outcome: AttemptOutcome) -> str:
+            nonlocal archive
+            if archive is None:
+                archive = self._archive_for(issue_number, attempt_id)
+            self._record_terminal_outcome(outcome, attempt_id, issue_number=issue_number)
+            completed_at = self._write_outcome(
+                archive, outcome, attempt_id,
+                issue_number=issue_number,
+                issue_title=checkpoint.issue_title,
+            )
+            self._backfill_archived_pull_request(archive, attempt_id)
+            return completed_at
+
+        def finish_completion(outcome: AttemptOutcome, completed_at: str, released: bool) -> None:
+            self._finish_attempt_completion(
+                checkpoint, outcome, archive, completed_at, released=released
+            )
+
+        def finish_replay() -> None:
+            self._seal_archive_and_emit(
+                self._archive_for(issue_number, attempt_id), attempt_id, issue_number=issue_number
+            )
+            self._telemetry_finish()
+
+        return AttemptFinalizer(
+            checkpoint=checkpoint,
+            ledger=self._completion_store,
+            attempt_state=self._attempt_state,
+            effects=FinalizationEffects(
+                release=release,
+                cleanup=cleanup,
+                check_handoff=partial(
+                    self._hold_failed_handoff, issue_number=issue_number, attempt_id=attempt_id
+                ),
+                resolve_handoff=partial(
+                    self._resolve_pending_handoff, issue_number=issue_number, attempt_id=attempt_id
+                ),
+                write_outcome=write_outcome,
+                finish_completion=finish_completion,
+                record_control=partial(self._record_control_finalization, attempt_id),
+                handoff_owned=partial(self._handoff_owned_by_attempt, attempt_id),
+                finish_replay=finish_replay,
+                workspace_held=workspace_held,
+                report_hold=partial(
+                    self._event_log, "attempt_finalization_held",
+                    level="WARNING", issue_number=issue_number,
+                ),
+                resolution_unavailable=lambda error: self._event_log(
+                    "operator_handoff_resolution_unavailable",
+                    f"{_exception_detail(error)} The pending handoff keeps waiting;",
+                    level="ERROR",
+                    issue_number=issue_number,
+                ),
+            ),
+        )
+
+    def _finish_attempt_completion(
+        self,
+        checkpoint: AttemptCheckpoint,
         outcome: AttemptOutcome,
         archive: AttemptArchive | None,
-        released: bool = False,
+        completed_at: str,
+        *,
+        released: bool,
     ) -> None:
-        """Record the durable completion boundary, then remove the checkpoint.
-
-        Accounting and the outcome archive precede the ledger entry, which is
-        written immediately before the control accounting transaction. The
-        at-most-once stop-plan decrement, the ``stopped`` transition, and the
-        stop-command completion commit in one control transaction keyed by
-        the stable attempt ID, immediately before checkpoint removal. A crash
-        before the ledger entry replays safely on restart: publication is
-        deduplicated by the attempt marker, release re-reads remote state
-        before mutating, and accounting is keyed by the stable attempt ID. A
-        crash between the ledger entry or the control transaction and
-        checkpoint removal is reconciled as "already finalized, only count
-        once and delete" instead of replaying the result comment, the issue
-        release, or the accounting. Checkpoint deletion alone is never
-        evidence of completion.
-        """
-
+        # The completion ledger already covers publication, release, and
+        # cleanup. Record control accounting before deleting the checkpoint,
+        # then seal the archive after its final write.
         attempt_id = checkpoint.started_at
-        self._record_terminal_outcome(outcome, attempt_id, issue_number=issue_number)
-        issue_title = getattr(checkpoint, "issue_title", None)
-        if not isinstance(issue_title, str) or not issue_title:
-            issue_title = None
-        completed_at = self._write_outcome(
-            archive,
-            outcome,
-            attempt_id,
-            issue_number=issue_number,
-            issue_title=issue_title,
-        )
-        self._backfill_archived_pull_request(archive, attempt_id)
-        if self._completion_store is not None:
-            self._completion_store.record(
-                attempt_id=attempt_id,
-                issue_number=issue_number,
-                branch=branch,
-                outcome=outcome,
-            )
+        issue_number = checkpoint.issue_number
         if not self._verdict_already_announced(checkpoint, attempt_id):
             # No verdict was recorded at publication (an attempt interrupted
             # before publication returned, or an older checkpoint): the
@@ -6762,7 +6650,7 @@ class AgentLifecycle:
             self._last_finished_summary(
                 attempt_id,
                 issue_number,
-                issue_title,
+                checkpoint.issue_title,
                 outcome,
                 completed_at,
                 archive,
@@ -7053,10 +6941,7 @@ class AgentLifecycle:
         if checkpoint is None:
             return None
         try:
-            finalized = (
-                self._completion_store is not None
-                and self._completion_store.is_finalized(checkpoint.started_at)
-            )
+            finalized = self._attempt_finalizer(checkpoint).replay()
         except CompletionStoreError as error:
             # An unreadable completion ledger is operator-repairable like
             # an unreadable checkpoint: hold without exiting rather than
@@ -7079,56 +6964,7 @@ class AgentLifecycle:
             )
             self._active_issue_number = None
             return None
-        if finalized:
-            # The previous process finalized every boundary step and recorded
-            # the attempt, then crashed before removing the checkpoint.
-            # Replaying any side effect here would duplicate the result
-            # comment, the issue release, or the completed-attempt accounting,
-            # so the saved accounting is applied at most once and only the
-            # leftover checkpoint is removed. A stop plan that waited for
-            # this attempt completes here: its whole boundary is durable.
-            if self._completion_store is not None:
-                completions = self._completion_store.read_all()
-                terminal = completions.get(checkpoint.started_at)
-                if terminal is not None:
-                    self._record_control_finalization(
-                        checkpoint.started_at, terminal.outcome
-                    )
-                    # The previous process recorded every boundary but may
-                    # have crashed before resolving the handoff it waited
-                    # for; without a prepared tree prior validation stands.
-                    handoff_failed = self._resolve_pending_handoff(
-                        issue_number=checkpoint.issue_number,
-                        attempt_id=checkpoint.started_at,
-                        outcome=terminal.outcome,
-                        prepared=None,
-                    )
-                    if handoff_failed is False and self._handoff_owned_by_attempt(
-                        checkpoint.started_at
-                    ):
-                        # The handoff failed for this attempt: keep the
-                        # leftover checkpoint for operator recovery instead
-                        # of deleting the last handle on the retained work.
-                        self._event_log(
-                            "attempt_finalization_held",
-                            "A failed operator handoff owns this attempt; the branch, "
-                            "checkpoint, and working tree are preserved for recovery.",
-                            level="WARNING",
-                            issue_number=checkpoint.issue_number,
-                        )
-                        self._active_issue_number = None
-                        return None
-            self._attempt_state.delete()
-            # The previous process may have crashed between the checkpoint
-            # removal and the seal: finish the archive boundary now when the
-            # archive is still unsealed. An already Sealed archive is left
-            # untouched, so recovering it writes nothing.
-            self._seal_archive_and_emit(
-                self._archive_for(checkpoint.issue_number, checkpoint.started_at),
-                checkpoint.started_at,
-                issue_number=checkpoint.issue_number,
-            )
-            self._telemetry_finish()
+        if finalized is not None:
             self._active_issue_number = None
             return None
         # The attempt was interrupted before its durable boundary, so a
@@ -7207,98 +7043,9 @@ class AgentLifecycle:
                 base_branch=profile.base_branch, issue_number=claim.issue.number
             )
             self._record_claim_lease(prepared, claim.issue.number)
-            if checkpoint.phase is AttemptPhase.MODEL_RUNNING:
-                commits = self._workspace.commits_added(prepared)
-                has_commits = bool(commits)
-                if commits:
-                    if _final_check_was_interrupted(archive):
-                        # The previous process logged final_check_started but
-                        # never finished the check (kill, crash, or container
-                        # restart). Report that honestly instead of blaming
-                        # model execution; the branch is retained for resume.
-                        self._event_log(
-                            "final_check_interrupted",
-                            "The final check started but never finished; the attempt process "
-                            "died mid-check.",
-                            level="ERROR",
-                            issue_number=claim.issue.number,
-                        )
-                        decision = CompletionDecision(
-                            AttemptOutcome.INFRASTRUCTURE_ERROR,
-                            False,
-                            PublicationPath.PARTIAL,
-                            (
-                                "Final check was interrupted before completing; committed work "
-                                "is preserved on the branch.",
-                            ),
-                        )
-                    else:
-                        self._attempt_state.transition(AttemptPhase.PUSHING)
-                        self._event_log(
-                            "attempt_phase_transitioned",
-                            f"phase={AttemptPhase.PUSHING.value}",
-                            level="INFO",
-                            issue_number=claim.issue.number,
-                        )
-                        decision = CompletionDecision(
-                            AttemptOutcome.INCOMPLETE, False, PublicationPath.PARTIAL,
-                            ("Model execution was interrupted; preserved committed work.",),
-                        )
-                else:
-                    decision = _infrastructure_decision("Model execution was interrupted without commits.")
-            elif checkpoint.phase in (AttemptPhase.PUSHING, AttemptPhase.PUBLISHING):
-                recovered_commits = self._workspace.commits_added(prepared)
-                has_commits = bool(recovered_commits)
-                recovered_note_commit = self._workspace.handoff_note_commit(
-                    prepared, claim.issue.number, attempt_id=checkpoint.started_at
-                )
-                if recovered_note_commit is not None:
-                    validation = _validate_handoff_note(
-                        recovered_note_commit,
-                        recovered_commits,
-                        claim.issue.number,
-                        self._workspace.working_directory,
-                        prepared.base_revision,
-                        note_commit_revisions=_this_attempt_note_commit_revisions(
-                            self._workspace,
-                            prepared,
-                            claim.issue.number,
-                            checkpoint.started_at,
-                        ),
-                    )
-                    _emit_handoff_note_events(
-                        self._event_log, claim.issue.number, validation
-                    )
-                    if validation.valid:
-                        decision = CompletionDecision(
-                            AttemptOutcome.HANDOFF, False, PublicationPath.PARTIAL,
-                            ("Recovered a previously committed handoff note for publication.",),
-                        )
-                    else:
-                        # An invalid recovered note is ordinary incomplete
-                        # work, not an infrastructure failure: the preserved
-                        # commits still publish on the partial path with the
-                        # validation reason attached.
-                        decision = CompletionDecision(
-                            AttemptOutcome.INCOMPLETE, False, PublicationPath.PARTIAL,
-                            (validation.reason,),
-                        )
-                else:
-                    decision = CompletionDecision(
-                        None, True, PublicationPath.COMPLETE,
-                        ("Recovered previously completed local evidence for publication.",),
-                    )
-            else:
-                decision = _infrastructure_decision("Attempt was interrupted before model execution.")
-            details = decision.reasons[0]
-            note_commit_sha = None
-            if decision.outcome is AttemptOutcome.HANDOFF:
-                details = _read_handoff_note(self._workspace.working_directory, claim.issue.number)
-                note_commit = self._workspace.handoff_note_commit(
-                    prepared, claim.issue.number, attempt_id=checkpoint.started_at
-                )
-                if note_commit is not None:
-                    note_commit_sha = note_commit.revision
+            decision, details, note_commit_sha, has_commits = self._infer_retry_decision(
+                checkpoint, claim, prepared, at_startup=True
+            )
             publication_started_at = self._clock()
             # A verdict recorded before the restart is never recomputed (ADR
             # 0010): republication aims at it, and when that cannot be done
@@ -7540,92 +7287,23 @@ class AgentLifecycle:
             outcome = AttemptOutcome.INFRASTRUCTURE_ERROR
             raise
         finally:
-            # Same durable completion boundary as the live-attempt path (see
-            # run_once): only a confirmed comment plus a completed release
-            # plus durable cleanup may record the attempt and remove its
-            # checkpoint. Anything else preserves everything for recovery.
-            # A failed operator handoff holds the same boundary: the result
-            # comment is already published truthfully, but the issue stays
-            # assigned and the checkpoint, branch, and working tree stay
-            # retained for `recovery retry` or `recovery release` instead of
-            # finalizing, across restarts with the original deadlines.
-            hold = comment_posted and self._hold_failed_handoff(
-                issue_number=claim.issue.number,
-                attempt_id=checkpoint.started_at,
-                outcome=outcome,
+            # The durable completion boundary lives in one module
+            # (``simple_coding_agent.finalization.AttemptFinalizer``):
+            # first handoff hold check, release, cleanup, second hold
+            # check, ledger commit, handoff resolution. Anything short of
+            # finalized keeps the checkpoint, branch, and working tree for
+            # recovery or inspection.
+            self._finalize_live_attempt(
+                claim=claim,
+                checkpoint=checkpoint,
                 prepared=prepared,
+                outcome=outcome,
+                comment_posted=comment_posted,
+                retain_branch=retain_branch,
+                profile=profile,
                 publication_started_at=publication_started_at,
+                archive=archive,
             )
-            released = False
-            try:
-                if comment_posted and not hold:
-                    self._release(claim, outcome, checkpoint)
-                    released = True
-            finally:
-                cleanup_ok = prepared is None
-                try:
-                    if prepared is not None and not hold:
-                        self._workspace.cleanup(
-                            base_branch=profile.base_branch if profile is not None else "main",
-                            prepared=prepared,
-                            retain_branch=retain_branch or not comment_posted,
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                        )
-                        cleanup_ok = True
-                        self._observe_and_remember_workspace_dirty(
-                            checkpoint.started_at
-                        )
-                except DirtyWorkspaceError as error:
-                    # Cleanup refused to leave the attempt branch while the
-                    # tree is dirty: hold intake with everything preserved
-                    # for operator inspection instead of carrying uncommitted
-                    # work onto the base or claiming further issues.
-                    self._hold_dirty_workspace(claim.issue.number, error)
-                finally:
-                    if comment_posted and released and cleanup_ok and not hold:
-                        # Publication already confirmed (comment posted) before
-                        # release began: only the whole-command budget still
-                        # applies, not the concluded publication window.
-                        # Cleanup has checked the base back out, so the note
-                        # is not re-read from the tree: the check before
-                        # release already validated it on the attempt's tree.
-                        hold = self._hold_failed_handoff(
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                            outcome=outcome,
-                            prepared=None,
-                            publication_started_at=publication_started_at,
-                            check_allowance=False,
-                        )
-                    if comment_posted and released and cleanup_ok and not hold:
-                        self._commit_finalization(
-                            checkpoint, claim.issue.number, prepared.branch
-                            if prepared is not None else checkpoint.branch,
-                            outcome, archive,
-                        )
-                        self._resolve_pending_handoff(
-                            issue_number=claim.issue.number,
-                            attempt_id=checkpoint.started_at,
-                            outcome=outcome,
-                            prepared=None,  # tree already cleaned up
-                            publication_started_at=publication_started_at,
-                            check_allowance=False,
-                        )
-                    else:
-                        self._event_log(
-                            "attempt_finalization_held",
-                            "Publication, release, or cleanup is unconfirmed, or a failed"
-                            " operator handoff owns this attempt; the branch, "
-                            "checkpoint, and working tree are preserved for recovery.",
-                            level="WARNING",
-                            issue_number=claim.issue.number,
-                        )
-                    # Reconciliation is finished (finalized or held); a later
-                    # resume sees a retained checkpoint here, not an active
-                    # attempt.
-                    with self._control_lock:
-                        self._attempt_processing = False
         self._active_issue_number = None
         return outcome
 
@@ -8756,21 +8434,6 @@ class AgentLifecycle:
         return finished_at
 
 
-def _final_check_was_interrupted(archive: AttemptArchive | None) -> bool:
-    """Whether a previous process died after starting the final check.
-
-    The runner records ``final_check_started`` immediately before running the
-    check and ``final_check_finished`` right after it returns, so a marker
-    without its finish means the process never survived the check — the one
-    signature a SIGKILL/OOM leaves behind.
-    """
-
-    if archive is None:
-        return False
-    record = archive.read_attempt()
-    return bool(record.get("final_check_started")) and not record.get("final_check_finished")
-
-
 def _format_conflicted_files(files: tuple[str, ...]) -> str:
     """Render the conflicted file list for event details, or "" when unknown."""
 
@@ -8897,20 +8560,43 @@ def _published_pull_request_value(published: object) -> dict | None:
     return {"number": number, "url": url}
 
 
+def _collect_review_evidence(
+    execution: object, review_count: int, review_cycles: int
+) -> ReviewEvidence:
+    """Build review evidence from the collected ``review-findings`` block.
+
+    Findings come from the main thread's final aggregation (its last
+    assistant text) in the fenced ``review-findings`` format the starting
+    prompt requires. The skill invocation count still gates collection: with
+    no ``code-review`` invocation nothing ran, and with an invocation but no
+    parseable block nothing was collected. An explicit ``none`` block is a
+    collected all-clear.
+    """
+
+    if review_count <= 0:
+        return ReviewEvidence((), review_cycles)
+    parsed = parse_review_findings(getattr(execution, "last_assistant_text", None))
+    if parsed is None:
+        return ReviewEvidence((), review_cycles)
+    return ReviewEvidence(parsed, review_cycles, True)
+
+
 def _review_findings_text(review: ReviewEvidence, review_count: int) -> str:
     """Render the published "Review findings" line without claiming uncollected work.
 
-    Findings are never parsed out of the ``code-review`` skill output (tracked
-    separately), so an empty tuple must not read as ``all clear``: when the
-    skill was invoked its findings were not collected, and when it was never
-    invoked no review ran.
+    A collected ``review-findings`` block decides the line: its summaries, or
+    ``none`` for an explicit all-clear. An empty tuple without a collected
+    block must not read as ``all clear``: when the skill was invoked its
+    findings were not collected, and when it was never invoked no review ran.
     """
 
     if review.findings:
         return "; ".join(finding.summary for finding in review.findings)
-    if review_count > 0:
-        return "not collected"
-    return "not run"
+    if review_count <= 0:
+        return "not run"
+    if getattr(review, "collected", False):
+        return "none"
+    return "not collected"
 
 
 def _execute_model(
@@ -8960,46 +8646,6 @@ def _execute_model(
             working_directory=working_directory,
             issue_number=issue_number,
             archive=archive,
-        )
-
-
-def _emit_handoff_note_events(
-    event_log: Callable[..., None],
-    issue_number: int,
-    validation: _HandoffNoteValidation,
-) -> None:
-    """Emit the WARNING events for one handoff-note verdict.
-
-    A bad ``started_at`` never rejects the note: it emits
-    ``handoff_note_started_at_invalid`` and the note is otherwise judged as
-    before. A mistyped ``last_work_commit`` (a near-copy of the expected
-    revision that names no commit) likewise warns via
-    ``handoff_note_last_work_commit_mistyped`` without rejecting. Any
-    invalid note additionally emits ``handoff_note_rejected``
-    with the validation reason, so a silent downgrade to ``incomplete`` is
-    always visible in the event stream.
-    """
-
-    if validation.started_at_warning:
-        event_log(
-            "handoff_note_started_at_invalid",
-            validation.started_at_warning,
-            level="WARNING",
-            issue_number=issue_number,
-        )
-    if validation.last_work_commit_warning:
-        event_log(
-            "handoff_note_last_work_commit_mistyped",
-            validation.last_work_commit_warning,
-            level="WARNING",
-            issue_number=issue_number,
-        )
-    if not validation.valid:
-        event_log(
-            "handoff_note_rejected",
-            validation.reason,
-            level="WARNING",
-            issue_number=issue_number,
         )
 
 
@@ -9081,18 +8727,6 @@ def _log_completion_decision(
     )
 
 
-def _command_failure_detail(result: object, *, limit: int = 4000) -> str:
-    """Surface the failing command and its output for the live event stream."""
-
-    failed = _select_failed_command(result)
-    if failed is None:
-        return "timed out before any command ran"
-    stderr = (getattr(failed, "stderr", "") or "").strip()
-    output = stderr or (getattr(failed, "stdout", "") or "").strip()
-    detail = f"`{getattr(failed, 'command', '')}` (exit {getattr(failed, 'exit_code', None)}): {output}"
-    return detail[:limit]
-
-
 def _archive_commands(archive: AttemptArchive | None, name: str, result: object) -> None:
     """Keep setup, baseline, and final-check evidence in distinct artifacts."""
 
@@ -9103,22 +8737,6 @@ def _archive_commands(archive: AttemptArchive | None, name: str, result: object)
     stderr = "".join(getattr(command, "stderr", "") for command in commands)
     archive.write_text(f"{name}_stdout.log", stdout)
     archive.write_text(f"{name}_stderr.log", stderr)
-
-
-def _read_handoff_note(working_directory: Path, issue_number: int) -> str:
-    """Read the model-authored handoff note verbatim, for the result comment.
-
-    The comment copy is the durable, human-visible record; the file on the
-    branch is what a continuation is pointed at (see _build_starting_prompt).
-    Missing is reported rather than raised: the note is written by the model
-    in the SDK session this function has no control over.
-    """
-
-    note_path = working_directory / handoff_note_relpath(issue_number)
-    try:
-        return note_path.read_text()
-    except OSError:
-        return "Handoff was requested, but the handoff note file could not be read."
 
 
 def _prompt_redactor(
@@ -9177,6 +8795,14 @@ def _gate_section(
             "an attempt with commits but no `code-review` invocation in this run "
             "is classified as incomplete, even when the checks pass and the "
             "change is small (for example formatting).",
+            "After the review, report its final findings in your last message as "
+            "a fenced `review-findings` block, one finding per line as "
+            "`- <severity>: <summary>` with severity `must-fix` for issues "
+            "that must block completion and `suggestion` for advisory notes "
+            "(for example: `- must-fix: data race in the token ledger`). "
+            "When the review found nothing, write a block containing only "
+            "`none`. Only this block is collected as review evidence; "
+            "findings written anywhere else are not collected.",
         ]
     if profile.env:
         names = ", ".join(profile.env.keys())
@@ -9208,6 +8834,7 @@ def _build_starting_prompt(
     redactions: Sequence[str] = (),
     setup_deferred: bool = False,
     baseline: object | None = None,
+    fresh_baseline_tolerated: bool = False,
 ) -> str:
     """Compose the model's starting context from the issue body and trusted comments.
 
@@ -9218,8 +8845,9 @@ def _build_starting_prompt(
     already reachable on the resumed branch. A setup-deferred attempt adds
     the rebase-conflict resolution instruction.
 
-    A failed pre-model ``baseline`` (only possible on a tolerated continuation
-    baseline; a red first-attempt baseline stops before dispatch) adds the
+    A failed pre-model ``baseline`` (possible on a tolerated continuation
+    baseline or on a fresh fix-the-baseline attempt; any other red
+    first-attempt baseline stops before dispatch) adds the
     failure section so the model knows the branch is red and what to fix. A
     passing or absent baseline leaves the prompt byte-for-byte unchanged.
 
@@ -9248,9 +8876,40 @@ def _build_starting_prompt(
             "then continue the implementation."
         )
     if baseline is not None and not getattr(baseline, "succeeded", True):
-        parts.append(_build_baseline_failure_section(baseline))
+        parts.append(
+            _build_baseline_failure_section(
+                baseline, fresh_tolerated=fresh_baseline_tolerated and not continuation
+            )
+        )
     parts.append(_gate_section(profile, redactions))
     return "\n\n".join(parts)
+
+
+def _tolerates_red_baseline(issue: TrackerIssue, profile: object) -> bool:
+    """Whether a fresh attempt on this issue may start on a red baseline.
+
+    Either the ``fix-baseline`` label (the issue's whole purpose is to turn
+    the base branch green again) or the repository profile's
+    ``baseline: tolerate`` setting opts in. A continuation already tolerates
+    a red baseline, so this only matters for fresh attempts.
+    """
+
+    labels = getattr(issue, "labels", frozenset()) or frozenset()
+    if FIX_BASELINE in labels:
+        return True
+    return bool(getattr(profile, "tolerate_red_baseline", False))
+
+
+def _red_baseline_tolerance_sources(issue: TrackerIssue, profile: object) -> tuple[str, ...]:
+    """Human-readable sources that opted this attempt into red-baseline tolerance."""
+
+    sources: list[str] = []
+    labels = getattr(issue, "labels", frozenset()) or frozenset()
+    if FIX_BASELINE in labels:
+        sources.append(f"label:{FIX_BASELINE}")
+    if bool(getattr(profile, "tolerate_red_baseline", False)):
+        sources.append("profile:baseline=tolerate")
+    return tuple(sources)
 
 
 #: Result comments carrying this branch line never published a branch, so they
@@ -9294,881 +8953,6 @@ def _continuation_expected(
             continue
         return True
     return False
-
-
-# ``cost_soft_threshold`` is the legacy name of ``token_soft_threshold``: it is
-# still accepted when reading old notes, but new notes never use it.
-_ALLOWED_HANDOFF_REASONS = frozenset(
-    {
-        "token_soft_threshold",
-        "token_hard_ceiling",
-        "cost_soft_threshold",
-        "cost_hard_limit",
-        "turn_limit",
-        "time_limit",
-        "operator_request",
-    }
-)
-
-
-def _classify_handoff_reason(execution: object) -> str:
-    """Classify the emergency handoff note reason from structured signals.
-
-    The latched token hard-ceiling flag wins over every terminal signal; the
-    SDK budget signals map to ``cost_hard_limit``, turn signals to
-    ``turn_limit``, and timeout signals to ``time_limit``. The explanation
-    text is never read. Unknown signals default to ``cost_hard_limit``.
-    """
-
-    if bool(getattr(execution, "token_hard_ceiling_reached", False)):
-        return "token_hard_ceiling"
-    stop_reason = getattr(execution, "stop_reason", None) or ""
-    terminal_reason = getattr(execution, "terminal_reason", None) or ""
-    stop = stop_reason.lower() if isinstance(stop_reason, str) else ""
-    terminal = terminal_reason.lower() if isinstance(terminal_reason, str) else ""
-    if (
-        terminal in ("budget_exhausted", "error_max_budget_usd")
-        or "budget" in terminal
-        or stop == "max_budget_usd_exceeded"
-        or "budget" in stop
-    ):
-        return "cost_hard_limit"
-    if (
-        terminal in ("max_turns", "error_max_turns")
-        or "turn" in terminal
-        or stop == "max_turns_exceeded"
-        or "turn" in stop
-    ):
-        return "turn_limit"
-    if (
-        stop == "timeout"
-        or "timeout" in terminal
-        or "timeout" in stop
-        or stop.startswith("aborted_")
-        or terminal.startswith("aborted_")
-    ):
-        return "time_limit"
-    return "cost_hard_limit"
-
-
-# Bounds for the emergency handoff note: the tool-call trail shows the last
-# 15 calls, file lists show the first 50 entries plus a `+N more` line, the
-# last assistant text is truncated to about 1,500 characters, and a preserved
-# previous note is truncated to about 3,000 characters.
-_EMERGENCY_TOOL_TRAIL_LIMIT = 15
-_EMERGENCY_FILE_LIST_LIMIT = 50
-_EMERGENCY_ASSISTANT_TEXT_LIMIT = 1500
-_EMERGENCY_PREVIOUS_NOTE_LIMIT = 3000
-
-
-@dataclass(frozen=True)
-class _PreviousCompleteNote:
-    """A prior round's Handoff note commit and what it held.
-
-    ``content`` is ``None`` when the revision could not be read: the
-    emergency note then names the revision explicitly instead of pretending
-    the older note describes the current branch.
-    """
-
-    revision: str
-    content: str | None
-
-
-#: Scoping id for the previous-note lookup: unparseable by
-#: ``attempt_start_epoch`` on purpose, so ``handoff_note_commits`` applies no
-#: time bound and returns every round's note commits, newest first.
-_PREVIOUS_NOTE_ATTEMPT_ID = "previous-rounds"
-
-#: Marker the runtime stamps into every note it writes itself, distinguishing
-#: emergency notes (runtime evidence only) from complete ones.
-_RUNTIME_WRITTEN_MARKER = "written by the runtime"
-
-#: Provenance line appended to a note recovered from the model's final
-#: response. It must not contain ``_RUNTIME_WRITTEN_MARKER``: a recovered
-#: note carries the model's own assessment and still counts as a complete
-#: note for later rounds' previous-note lookup.
-_RECOVERED_NOTE_PROVENANCE = (
-    "Recovered by the runtime from the model's final response: the model "
-    "wrote this note but did not commit it."
-)
-
-#: Fenced code blocks in free model text; the language tag after the opening
-#: fence is optional and the closing fence must be present.
-_FENCED_BLOCK_PATTERN = re.compile(r"```[^\n]*\n?(.*?)```", re.DOTALL)
-
-
-def _extract_recovered_handoff_note(
-    last_assistant_text: object, issue_number: int, attempt_id: str
-) -> str | None:
-    """The first fenced block reading as this attempt's handoff note, if any.
-
-    A block qualifies when it parses with the matching title and ``issue``
-    field for this issue, ``started_at`` equal to the attempt id, and an
-    allowed ``reason``. Anything else (another issue's note, a stale attempt
-    id, prose) is ignored so the caller falls back to the emergency note.
-    """
-
-    if not isinstance(last_assistant_text, str) or not last_assistant_text:
-        return None
-    want = str(issue_number)
-    for match in _FENCED_BLOCK_PATTERN.finditer(last_assistant_text):
-        block = match.group(1).strip()
-        if not block:
-            continue
-        fields = _parse_handoff_note_fields(block)
-        if fields.get("title_issue") != want:
-            continue
-        if fields.get("issue") != want:
-            continue
-        if fields.get("started_at", "") != attempt_id:
-            continue
-        if fields.get("reason") not in _ALLOWED_HANDOFF_REASONS:
-            continue
-        return block
-    return None
-
-
-def _recovered_note_names_expected_work(
-    block: str, expected_revision: str, working_directory: Path
-) -> bool:
-    """Whether ``block`` names the preserved work beneath the note commit.
-
-    Mirrors the ``last_work_commit`` half of ``_validate_handoff_note`` (which
-    stays unchanged): an exact prefix of at least 7 characters, or a
-    transcription slip within two edits that names no real commit. A stale
-    value naming a real (older) commit stays rejected, so the caller falls
-    back to the emergency note instead of committing a note that could never
-    validate.
-    """
-
-    last_work_commit = _parse_handoff_note_fields(block).get("last_work_commit", "")
-    if expected_revision.startswith(last_work_commit) and len(last_work_commit) >= 7:
-        return True
-    return (
-        len(last_work_commit) >= 7
-        and _is_hex(last_work_commit)
-        and not _resolves_to_commit(working_directory, last_work_commit)
-        and _last_work_commit_typo_distance(last_work_commit, expected_revision, 2)
-        <= 2
-    )
-
-
-def _is_complete_handoff_note(content: str, issue_number: int) -> bool:
-    """Whether ``content`` is a complete note of an earlier round for this issue.
-
-    Complete means it parses with a matching title and ``issue`` field and
-    was not written by the runtime: an emergency note carries only runtime
-    evidence, never a continuation-ready assessment.
-    """
-
-    fields = _parse_handoff_note_fields(content)
-    return (
-        fields.get("title_issue") == str(issue_number)
-        and fields.get("issue") == str(issue_number)
-        and _RUNTIME_WRITTEN_MARKER not in content
-    )
-
-
-def _previous_complete_note(
-    workspace: AttemptWorkspace,
-    prepared: PreparedAttempt,
-    issue_number: int,
-) -> _PreviousCompleteNote | None:
-    """The newest complete Handoff note of an earlier round, if any.
-
-    Never raises: an unreadable history degrades to an absent or unreadable
-    note instead of failing the emergency path.
-    """
-
-    try:
-        commits = workspace.handoff_note_commits(
-            prepared, issue_number, attempt_id=_PREVIOUS_NOTE_ATTEMPT_ID
-        )
-    except Exception:
-        return None
-    unreadable: str | None = None
-    for commit in commits:
-        try:
-            content = workspace.handoff_note_content_at_revision(
-                commit.revision, issue_number
-            )
-        except Exception:
-            content = None
-        if content is None:
-            if unreadable is None:
-                unreadable = commit.revision
-            continue
-        if _is_complete_handoff_note(content, issue_number):
-            return _PreviousCompleteNote(revision=commit.revision, content=content)
-    if unreadable is not None:
-        return _PreviousCompleteNote(revision=unreadable, content=None)
-    return None
-
-
-def _build_emergency_handoff_note(
-    *,
-    issue_number: int,
-    started_at: str,
-    reason: str,
-    last_work_commit: str,
-    explanation: str,
-    diff_stat: str | None = None,
-    attempt_commits: Sequence[str] = (),
-    sealed_files: Sequence[str] | None = None,
-    edited_files: Sequence[str] = (),
-    last_assistant_text: str | None = None,
-    handoff_skill_invoked: bool = False,
-    tool_calls: Sequence[ToolCallRecord] = (),
-    last_check_call: ToolCallRecord | None = None,
-    baseline_result: object | None = None,
-    token_budget: Mapping[str, Any] | None = None,
-    archive_dir: str | None = None,
-    session_id: str | None = None,
-    previous_note: _PreviousCompleteNote | None = None,
-) -> str:
-    """Render the runtime-written handoff note for a limit stop without a model note.
-
-    The title and four header fields are exactly as before so
-    ``_validate_handoff_note`` still passes; every section below them
-    degrades to ``"not available"`` / ``"none recorded"`` / ``"none"``
-    instead of failing when a fact is missing.
-    """
-
-    header = (
-        f"# Handoff note: issue #{issue_number}\n\n"
-        f"- issue: {issue_number}\n"
-        f"- started_at: {started_at}\n"
-        f"- reason: {reason}\n"
-        f"- last_work_commit: {last_work_commit}\n"
-    )
-    sections = [
-        ("Provenance", _emergency_provenance(reason, explanation)),
-        ("Previous complete note", _emergency_previous_note(previous_note)),
-        (
-            "Changes",
-            _emergency_changes(
-                diff_stat=diff_stat,
-                attempt_commits=attempt_commits,
-                sealed_files=sealed_files,
-                edited_files=edited_files,
-            ),
-        ),
-        (
-            "Last model intent",
-            _emergency_last_intent(
-                last_assistant_text=last_assistant_text,
-                handoff_skill_invoked=handoff_skill_invoked,
-            ),
-        ),
-        (
-            "Activity trail",
-            _emergency_activity(
-                edited_files=edited_files,
-                tool_calls=tool_calls,
-                last_check_call=last_check_call,
-            ),
-        ),
-        ("Check state", _emergency_check_state(baseline_result=baseline_result)),
-        ("Budget facts", _emergency_budget(token_budget=token_budget)),
-        (
-            "Pointers",
-            _emergency_pointers(archive_dir=archive_dir, session_id=session_id),
-        ),
-        ("Remaining work", _emergency_remaining_work()),
-    ]
-    body = "".join(f"\n## {title}\n\n{content}\n" for title, content in sections)
-    return f"{header}{body}"
-
-
-def _emergency_provenance(reason: str, explanation: str) -> str:
-    """Who wrote the note and which limit fired."""
-
-    detail = (explanation or "").strip() or "not available"
-    return (
-        "This note was written by the runtime because the model did not write "
-        "a handoff note before the attempt ended.\n"
-        f"The limit that fired was `{reason}`.\n\n"
-        "Model's terminal explanation:\n\n"
-        f"{_blockquote(detail)}"
-    )
-
-
-def _emergency_previous_note(previous_note: _PreviousCompleteNote | None) -> str:
-    """The last complete note of an earlier round, or why none is shown.
-
-    A found note is quoted verbatim (capped) at its immutable revision and
-    marked as older context, clearly distinguished from the runtime evidence
-    below, which describes the current branch. A missing or unreadable note
-    is said explicitly, so the continuation never mistakes the older note
-    for the current branch state.
-    """
-
-    if previous_note is None:
-        return (
-            "No previous complete Handoff note was found on this branch: "
-            "no earlier round committed a readable, complete note for this issue."
-        )
-    if previous_note.content is None:
-        return (
-            "The previous round's Handoff note commit "
-            f"`{previous_note.revision}` could not be read from this branch, "
-            "so its older context is unavailable; only the runtime evidence "
-            "below describes the current branch."
-        )
-    content = previous_note.content.strip()
-    if len(content) > _EMERGENCY_PREVIOUS_NOTE_LIMIT:
-        content = content[:_EMERGENCY_PREVIOUS_NOTE_LIMIT] + "...[truncated]"
-    return (
-        "The last complete Handoff note "
-        f"(revision `{previous_note.revision}`) is preserved below as older "
-        "context: it describes the branch as an earlier round left it; the "
-        "runtime evidence below describes the current branch.\n\n"
-        f"{_blockquote(content)}"
-    )
-
-
-def _emergency_changes(
-    *,
-    diff_stat: str | None,
-    attempt_commits: Sequence[str],
-    sealed_files: Sequence[str] | None,
-    edited_files: Sequence[str],
-) -> str:
-    """Preserved work: diff stat, attempt commits, sealed and edited files."""
-
-    stat_block = (diff_stat or "").strip() or "not available"
-    commits = [line for line in (str(line).strip() for line in attempt_commits) if line]
-    commits_block = (
-        "\n".join(f"- {line}" for line in commits) if commits else "none"
-    )
-    if sealed_files is None:
-        sealed_block = "none"
-    else:
-        sealed_block = _format_capped_files(sealed_files, empty="none")
-    return (
-        "Changes since the verified base "
-        "(`git diff --stat <base>..<seal or HEAD>`):\n\n"
-        "```diff\n"
-        f"{stat_block}\n"
-        "```\n\n"
-        "Attempt commits (`git log --oneline <base>..HEAD`):\n\n"
-        f"{commits_block}\n\n"
-        "Files that were uncommitted when sealing happened "
-        "(committed by the seal commit):\n\n"
-        f"{sealed_block}\n\n"
-        "Files the model edited or created (Edit/Write calls):\n\n"
-        f"{_format_capped_files(edited_files, empty='none recorded')}"
-    )
-
-
-def _emergency_last_intent(
-    *,
-    last_assistant_text: str | None,
-    handoff_skill_invoked: bool,
-) -> str:
-    """The model's last words and whether it invoked the handoff skill."""
-
-    detail = (last_assistant_text or "").strip()
-    if not detail:
-        text_block = "not available"
-    elif len(detail) > _EMERGENCY_ASSISTANT_TEXT_LIMIT:
-        text_block = _blockquote(
-            detail[:_EMERGENCY_ASSISTANT_TEXT_LIMIT] + "...[truncated]"
-        )
-    else:
-        text_block = _blockquote(detail)
-    invoked = "invoked" if handoff_skill_invoked else "not invoked"
-    return (
-        "Last assistant text (truncated to about 1,500 characters):\n\n"
-        f"{text_block}\n\n"
-        f"Handoff skill on the main thread: {invoked}."
-    )
-
-
-def _emergency_activity(
-    *,
-    edited_files: Sequence[str],
-    tool_calls: Sequence[ToolCallRecord],
-    last_check_call: ToolCallRecord | None,
-) -> str:
-    """Edited files, the recent tool trail, and the last check-command call."""
-
-    trail = list(tool_calls)[-_EMERGENCY_TOOL_TRAIL_LIMIT:]
-    if trail:
-        calls_block = "\n".join(_format_tool_call(record) for record in trail)
-    else:
-        calls_block = "none recorded"
-    if last_check_call is None:
-        check_block = "none recorded"
-    else:
-        command = " ".join((last_check_call.command or "").split())
-        check_block = f"`{command}` ({last_check_call.outcome})"
-    return (
-        "Files the model edited or created (Edit/Write calls):\n\n"
-        f"{_format_capped_files(edited_files, empty='none recorded')}\n\n"
-        "Recent tool calls (last 15: tool, short target, ok/error flag):\n\n"
-        f"{calls_block}\n\n"
-        "Last Bash call running a profile `check` command:\n\n"
-        f"{check_block}"
-    )
-
-
-def _emergency_check_state(baseline_result: object | None) -> str:
-    """The final check never runs on this path; report the baseline if one ran."""
-
-    if baseline_result is None:
-        baseline_block = "not available (no baseline check ran)"
-    else:
-        succeeded = getattr(baseline_result, "succeeded", None)
-        if succeeded is True:
-            baseline_block = (
-                f"passed (exit {getattr(baseline_result, 'exit_code', None)})"
-            )
-        elif succeeded is False:
-            baseline_block = f"failed: {_command_failure_detail(baseline_result)}"
-        else:
-            baseline_block = "not available"
-    return (
-        "final check: not run (the runtime does not run the final check "
-        "before writing an emergency note).\n\n"
-        f"Baseline check (pre-model): {baseline_block}."
-    )
-
-
-def _emergency_budget(token_budget: Mapping[str, Any] | None) -> str:
-    """Token-budget facts, each degrading to ``not available`` when missing."""
-
-    budget = token_budget if isinstance(token_budget, Mapping) else {}
-    soft_crossed = budget.get("soft_threshold_crossed")
-    soft_at = budget.get("soft_threshold_crossed_at_tokens")
-    if soft_crossed and soft_at is not None:
-        soft_block = f"crossed at {soft_at} tokens"
-    elif soft_crossed:
-        soft_block = "crossed"
-    else:
-        soft_block = "not crossed"
-    prompt_cache = budget.get("prompt_cache")
-    hit_rate = (
-        prompt_cache.get("main_hit_rate")
-        if isinstance(prompt_cache, Mapping)
-        else None
-    )
-    lines = [
-        f"- budget_tokens: {_budget_value(budget.get('budget_tokens'))}",
-        f"- max_budget_tokens: {_budget_value(budget.get('max_budget_tokens'))}",
-        f"- soft threshold: {soft_block}",
-        f"- peak_main_context_tokens: "
-        f"{_budget_value(budget.get('peak_main_context_tokens'))}",
-        f"- main prompt-cache hit rate: "
-        f"{hit_rate if hit_rate is not None else 'not available'}",
-        f"- turns: {_budget_value(budget.get('turns'))}",
-        f"- elapsed: {_elapsed_value(budget.get('elapsed_seconds'))}",
-    ]
-    return "\n".join(lines)
-
-
-def _emergency_pointers(
-    *, archive_dir: str | None, session_id: str | None
-) -> str:
-    """Where to look next: the attempt log directory and the CLI session id."""
-
-    directory = (archive_dir or "").strip() or "not available"
-    session = (session_id or "").strip() or "not available"
-    return (
-        f"- attempt log directory: {directory}\n"
-        f"- CLI transcript session id: {session}"
-    )
-
-
-def _emergency_remaining_work() -> str:
-    """What is left: unknown to the runtime; the issue decides; nothing verified."""
-
-    return (
-        "The runtime could not determine what work remains: the attempt "
-        "stopped at a limit without a model-written assessment of what is "
-        "left.\n\n"
-        "The issue's acceptance criteria are the reference for what \"done\" "
-        "means. None were verified by the runtime on this path.\n\n"
-        "Review the sections above and continue implementation from the "
-        "preserved work on this branch."
-    )
-
-
-def _blockquote(text: str) -> str:
-    """Quote free model text so it can never be misread as a note header field."""
-
-    lines = text.strip().splitlines() or [text]
-    return "\n".join(f"> {line}" if line.strip() else ">" for line in lines)
-
-
-def _format_capped_files(files: Sequence[str], *, empty: str) -> str:
-    """Render a file list capped at 50 entries with a ``+N more`` line."""
-
-    paths = [str(path).strip() for path in files]
-    paths = [path for path in paths if path]
-    if not paths:
-        return empty
-    shown = paths[:_EMERGENCY_FILE_LIST_LIMIT]
-    lines = [f"- `{path}`" for path in shown]
-    remaining = len(paths) - len(shown)
-    if remaining:
-        lines.append(f"- +{remaining} more")
-    return "\n".join(lines)
-
-
-def _format_tool_call(record: ToolCallRecord) -> str:
-    """Render one trail entry as tool name, short target, and ok/error flag."""
-
-    target = f" {record.target}" if record.target else ""
-    return f"- `{record.tool}`{target} ({record.outcome})"
-
-
-def _budget_value(value: object) -> str:
-    return "not available" if value is None else str(value)
-
-
-def _elapsed_value(value: object) -> str:
-    if value is None:
-        return "not available"
-    return f"{value}s"
-
-
-def _main_thread_handoff_invoked(skill_events: object) -> bool:
-    """Whether the ``handoff`` skill was invoked in the main thread."""
-
-    events = skill_events if isinstance(skill_events, (list, tuple)) else ()
-    return any(
-        getattr(event, "name", None) == "handoff"
-        and getattr(event, "agent_id", None) is None
-        for event in events
-    )
-
-
-def _last_check_call(
-    bash_calls: Sequence[ToolCallRecord], check_commands: Sequence[str]
-) -> ToolCallRecord | None:
-    """The last Bash call whose command contains a profile ``check`` command."""
-
-    checks = tuple(
-        command
-        for command in check_commands
-        if isinstance(command, str) and command
-    )
-    if not checks:
-        return None
-    for record in reversed(list(bash_calls)):
-        command = record.command if isinstance(record, ToolCallRecord) else ""
-        if any(check in command for check in checks):
-            return record
-    return None
-
-
-def _git_diff_stat(
-    working_directory: Path, base_revision: str, endpoint: str
-) -> str | None:
-    """Best-effort ``git diff --stat`` for the emergency note; ``None`` when unavailable."""
-
-    try:
-        completed = subprocess.run(
-            ("git", "diff", "--stat", f"{base_revision}..{endpoint}"),
-            cwd=working_directory,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except Exception:
-        return None
-    if completed.returncode != 0:
-        return None
-    output = (completed.stdout or "").strip()
-    return output if output else "(no differences)"
-
-_HANDOFF_NOTE_TITLE_PATTERN = re.compile(r"^#\s*Handoff note:\s*issue #(\d+)")
-_HANDOFF_NOTE_FIELD_PATTERN = re.compile(r"^-\s*(issue|started_at|reason|last_work_commit):\s*(.+?)\s*$")
-
-
-@dataclass(frozen=True)
-class _HandoffNoteValidation:
-    """Whether a handoff note commit is trustworthy enough to publish."""
-
-    valid: bool
-    reason: str = ""
-    started_at_warning: str | None = None
-    last_work_commit_warning: str | None = None
-
-
-_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-
-
-def _is_hex(value: str) -> bool:
-    """Whether ``value`` is a non-empty hexadecimal string."""
-
-    return bool(value) and all(char in _HEX_DIGITS for char in value)
-
-
-def _levenshtein_within(first: str, second: str, limit: int) -> int:
-    """Levenshtein distance between two strings, capped at ``limit + 1``.
-
-    The full matrix is tiny here (both sides are at most 40 characters),
-    so this stays simple: a two-row dynamic program with an early exit
-    when the current row's minimum already exceeds ``limit``.
-    """
-
-    if first == second:
-        return 0
-    if abs(len(first) - len(second)) > limit:
-        return limit + 1
-    previous = list(range(len(second) + 1))
-    for i, first_char in enumerate(first, start=1):
-        current = [i]
-        row_min = i
-        for j, second_char in enumerate(second, start=1):
-            cost = 0 if first_char == second_char else 1
-            best = min(
-                previous[j] + 1,  # deletion
-                current[j - 1] + 1,  # insertion
-                previous[j - 1] + cost,  # substitution
-            )
-            current.append(best)
-            if best < row_min:
-                row_min = best
-        if row_min > limit:
-            return limit + 1
-        previous = current
-    distance = previous[-1]
-    return distance if distance <= limit else limit + 1
-
-
-def _last_work_commit_typo_distance(value: str, expected: str, limit: int) -> int:
-    """Smallest edit distance from ``value`` to any long-enough prefix of ``expected``.
-
-    Only prefixes of ``expected`` that are at least 7 characters long count:
-    a short typed fragment matching an equally short prefix proves nothing.
-    """
-
-    best = limit + 1
-    for end in range(7, len(expected) + 1):
-        distance = _levenshtein_within(value, expected[:end], limit)
-        if distance < best:
-            best = distance
-            if best == 0:
-                break
-    return best
-
-
-def _resolves_to_commit(working_directory: Path, value: str) -> bool:
-    """Whether ``value`` names a commit in the attempt's repository.
-
-    A transcription slip names nothing; a stale ``last_work_commit`` names
-    the real (older) commit the note was actually written against (#323).
-    Anything git cannot report (not a repository, unreadable object store)
-    counts as not resolving, so validation degrades to the typo check.
-    """
-
-    try:
-        completed = subprocess.run(
-            ("git", "rev-parse", "--verify", "--quiet", f"{value}^{{commit}}"),
-            cwd=working_directory,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except Exception:
-        return False
-    return completed.returncode == 0
-
-
-def _this_attempt_note_commit_revisions(
-    workspace: AttemptWorkspace,
-    prepared: PreparedAttempt,
-    issue_number: int,
-    attempt_id: str,
-) -> frozenset[str]:
-    """Revisions of this attempt's note-run commits for note validation.
-
-    The run is every note-touching commit of this attempt except work
-    commits that only touched the note path by deleting a stale note
-    alongside a real change: those end the run, so validation expects
-    them as ``last_work_commit`` instead of skipping past them. A
-    commit that cannot be inspected fails closed to work (it is not
-    skipped), which is exactly the pre-fix strictness: validation then
-    expects the commit directly beneath the note.
-    """
-
-    try:
-        commits = workspace.handoff_note_commits(
-            prepared, issue_number, attempt_id=attempt_id
-        )
-    except Exception:
-        return frozenset()
-    run: list[str] = []
-    for commit in commits:
-        try:
-            carries_work = workspace.handoff_note_commit_carries_work(
-                commit.revision, issue_number
-            )
-        except Exception:
-            continue
-        if not carries_work:
-            run.append(commit.revision)
-    return frozenset(run)
-
-
-def _validate_handoff_note(
-    note_commit: AttemptCommit | None,
-    commits: Sequence[AttemptCommit],
-    issue_number: int,
-    working_directory: Path,
-    base_revision: str,
-    *,
-    note_commit_revisions: Collection[str] | None = None,
-) -> _HandoffNoteValidation:
-    """Confirm a handoff has a trustworthy, committed note before it may publish.
-
-    The note is located by path (the newest attempt commit touching the
-    issue's handoff note file), not by position: a seal commit landing on
-    top of a model-committed note does not hide it. Recognizing the note
-    commit only proves a commit touched that path; it does not prove the
-    note file was actually written, belongs to this issue and attempt, or
-    reflects the work actually preserved. All of that is checked here,
-    since a continuation trusts the note and a human trusts the
-    ``round-finished`` label that only a valid handoff may add.
-    """
-
-    if note_commit is None:
-        return _HandoffNoteValidation(
-            False,
-            "Handoff was requested, but no handoff note commit is on the branch.",
-        )
-    # The seal commit (when the model left dirty work after committing its
-    # own note) only adds other files, so reading the note file from the
-    # checked-out working tree reads the committed note content.
-    note_path = working_directory / handoff_note_relpath(issue_number)
-    try:
-        text = note_path.read_text()
-    except OSError:
-        return _HandoffNoteValidation(
-            False,
-            "Handoff was requested, but the handoff note file could not be read "
-            "from the committed branch state.",
-        )
-    fields = _parse_handoff_note_fields(text)
-    # ``started_at`` is the attempt id owned by the runner: it is
-    # informational, never a gate. A missing or malformed value produces a
-    # warning carried alongside the verdict instead of rejecting the note.
-    started_at = fields.get("started_at", "")
-    started_at_warning: str | None = None
-    if not started_at:
-        started_at_warning = (
-            f"issue #{issue_number}: the handoff note's `started_at` field is"
-            " missing; it should carry the attempt id."
-        )
-    elif not _is_iso8601(started_at):
-        started_at_warning = (
-            f"issue #{issue_number}: the handoff note's `started_at` value"
-            f" {started_at!r} is not valid ISO-8601; it should carry the attempt id."
-        )
-    if fields.get("title_issue") != str(issue_number):
-        return _HandoffNoteValidation(
-            False,
-            "Handoff note does not carry the required title for this issue.",
-            started_at_warning,
-        )
-    if fields.get("issue") != str(issue_number):
-        return _HandoffNoteValidation(
-            False,
-            "Handoff note is missing a matching `issue` field.",
-            started_at_warning,
-        )
-    if fields.get("reason") not in _ALLOWED_HANDOFF_REASONS:
-        return _HandoffNoteValidation(
-            False,
-            "Handoff note is missing a valid `reason` field.",
-            started_at_warning,
-        )
-    last_work_commit = fields.get("last_work_commit", "")
-    # The note describes the work preserved beneath it: the attempt commit
-    # directly under the note in newest-first order, or the base revision
-    # when the note is the oldest attempt commit. When the model committed
-    # the note more than once, the commits beneath the newest note commit
-    # are earlier note commits of this same attempt, not work: skip the
-    # unbroken run of this attempt's note-run commits below the note and
-    # expect the first commit beneath that run. A note-touching commit
-    # that deleted the note while carrying other files is work that
-    # dropped a stale note, not a note commit, so it is already excluded
-    # from ``note_commit_revisions`` and ends the run. Note commits from
-    # earlier rounds of a continued branch are never in
-    # ``note_commit_revisions``, so a new round that names the previous
-    # round's note commit (HEAD at injection) still validates.
-    if note_commit_revisions is None:
-        note_revisions = {note_commit.revision}
-    else:
-        note_revisions = set(note_commit_revisions) | {note_commit.revision}
-    note_index = next(
-        (index for index, commit in enumerate(commits) if commit.revision == note_commit.revision),
-        None,
-    )
-    if note_index is None:
-        expected_last_work_commit = base_revision
-    else:
-        expected_last_work_commit = expected_handoff_last_work_commit(
-            [commit.revision for commit in commits],
-            note_revisions,
-            base_revision,
-            start=note_index + 1,
-        )
-    if expected_last_work_commit.startswith(last_work_commit) and len(last_work_commit) >= 7:
-        return _HandoffNoteValidation(True, started_at_warning=started_at_warning)
-    # Not an exact prefix: tell a transcription slip apart from a stale note.
-    # A near-copy of the expected revision that names no commit is evidence
-    # the model copied the right value and slipped; a value naming a real
-    # (older) commit is the stale-HEAD case (#323) and stays rejected, as
-    # does anything further than two edits away, non-hex, or missing.
-    if (
-        len(last_work_commit) >= 7
-        and _is_hex(last_work_commit)
-        and not _resolves_to_commit(working_directory, last_work_commit)
-        and _last_work_commit_typo_distance(last_work_commit, expected_last_work_commit, 2)
-        <= 2
-    ):
-        return _HandoffNoteValidation(
-            True,
-            started_at_warning=started_at_warning,
-            last_work_commit_warning=(
-                f"issue #{issue_number}: the handoff note's `last_work_commit` value"
-                f" {last_work_commit!r} is not an exact prefix of the expected"
-                f" revision {expected_last_work_commit!r}; accepting as a"
-                " transcription slip."
-            ),
-        )
-    return _HandoffNoteValidation(
-        False,
-        "Handoff note's `last_work_commit` does not match the last preserved "
-        "work commit.",
-        started_at_warning,
-    )
-
-
-def _parse_handoff_note_fields(text: str) -> dict[str, str]:
-    fields: dict[str, str] = {}
-    for line in text.splitlines():
-        title_match = _HANDOFF_NOTE_TITLE_PATTERN.match(line)
-        if title_match and "title_issue" not in fields:
-            fields["title_issue"] = title_match.group(1)
-            continue
-        field_match = _HANDOFF_NOTE_FIELD_PATTERN.match(line)
-        if field_match:
-            fields[field_match.group(1)] = field_match.group(2)
-    return fields
-
-
-def _is_iso8601(value: str) -> bool:
-    candidate = f"{value[:-1]}+00:00" if value.endswith("Z") else value
-    try:
-        datetime.fromisoformat(candidate)
-    except ValueError:
-        return False
-    return True
 
 
 #: The longest reason a recorded verdict keeps (the first line of the
@@ -10250,12 +9034,6 @@ def _decision_for_recorded_verdict(
         else PublicationPath.NONE
     )
     return (CompletionDecision(outcome, False, path, (text,)), text, None)
-
-
-def _infrastructure_decision(reason: str) -> CompletionDecision:
-    return CompletionDecision(
-        AttemptOutcome.INFRASTRUCTURE_ERROR, False, PublicationPath.NONE, (reason,)
-    )
 
 
 def _exception_detail(error: Exception) -> str:

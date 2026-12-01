@@ -9,8 +9,12 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from enum import StrEnum
+from typing import Protocol
 
+from simple_coding_agent.attempt_state import AttemptCheckpoint, AttemptStateStore
 from simple_coding_agent.completion import AttemptOutcome
+from simple_coding_agent.git_workspace import DirtyWorkspaceError, PreparedAttempt
 
 
 @dataclass(frozen=True)
@@ -39,24 +43,40 @@ class AttemptCompletionStore:
     any side effect or accounting.
     """
 
-    def __init__(self, data_dir: Path, *, clock: Callable[[], datetime] | None = None) -> None:
+    def __init__(
+        self, data_dir: Path, *, clock: Callable[[], datetime] | None = None
+    ) -> None:
         self._path = data_dir / "state" / "completed_attempts.json"
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def is_finalized(self, attempt_id: str) -> bool:
         """Return True when this attempt ID already completed its boundary."""
 
-        return attempt_id in self._read()
+        return self.get(attempt_id) is not None
+
+    def get(self, attempt_id: str) -> AttemptCompletion | None:
+        """Read the completion record of a finalized attempt."""
+
+        return self._read().get(attempt_id)
 
     def record(
-        self, *, attempt_id: str, issue_number: int, branch: str, outcome: AttemptOutcome
+        self,
+        *,
+        attempt_id: str,
+        issue_number: int,
+        branch: str,
+        outcome: AttemptOutcome,
     ) -> bool:
         """Record one finalized attempt; return False when it was already recorded."""
 
         records = self._read()
         if attempt_id in records:
             return False
-        if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
+        if (
+            isinstance(issue_number, bool)
+            or not isinstance(issue_number, int)
+            or issue_number <= 0
+        ):
             raise CompletionStoreError("Issue number must be a positive integer")
         if not isinstance(branch, str) or not branch.strip():
             raise CompletionStoreError("Branch must be a non-empty string")
@@ -126,7 +146,9 @@ class AttemptCompletionStore:
                 os.fsync(file.fileno())
             os.replace(temporary, self._path)
         except OSError as error:
-            raise CompletionStoreError("Completion record could not be written") from error
+            raise CompletionStoreError(
+                "Completion record could not be written"
+            ) from error
         finally:
             if temporary is not None:
                 try:
@@ -149,7 +171,11 @@ def _completion_from_json(attempt_id: object, value: object) -> AttemptCompletio
     branch = value["branch"]
     outcome = value["outcome"]
     completed_at = value["completed_at"]
-    if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
+    if (
+        isinstance(issue_number, bool)
+        or not isinstance(issue_number, int)
+        or issue_number <= 0
+    ):
         raise ValueError("invalid issue number")
     if not isinstance(branch, str) or not branch.strip():
         raise ValueError("invalid branch")
@@ -168,3 +194,337 @@ def _timestamp(value: datetime) -> str:
     if value.tzinfo is None:
         raise CompletionStoreError("Completion clock must include a timezone")
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+class FinalizationMode(StrEnum):
+    NORMAL = "normal"
+    RECOVERY_RETRY = "recovery_retry"
+    RECOVERY_RELEASE = "recovery_release"
+
+
+class FinalizationStage(StrEnum):
+    BEFORE_RELEASE = "before_release"
+    RELEASE = "release"
+    CLEANUP = "cleanup"
+    AFTER_CLEANUP = "after_cleanup"
+    ACCOUNTING = "accounting"
+    HANDOFF = "handoff"
+
+
+class HeldReason(StrEnum):
+    PUBLICATION_UNCONFIRMED = "publication_unconfirmed"
+    HANDOFF_NOT_FULFILLED = "handoff_not_fulfilled"
+    RELEASE_FAILED = "release_failed"
+    CLEANUP_FAILED = "cleanup_failed"
+    ACCOUNTING_FAILED = "accounting_failed"
+
+
+@dataclass(frozen=True)
+class PublicationState:
+    confirmed: bool
+    started_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class FinalizeRequest:
+    outcome: AttemptOutcome
+    publication: PublicationState
+    prepared: PreparedAttempt | None = None
+    base_branch: str = "main"
+    retain_branch: bool = False
+    mode: FinalizationMode = FinalizationMode.NORMAL
+
+
+@dataclass(frozen=True)
+class Finalized:
+    outcome: AttemptOutcome
+
+
+@dataclass(frozen=True)
+class Held:
+    reason: HeldReason
+    stage: FinalizationStage
+    detail: str
+    error: BaseException | None = None
+
+
+class HandoffPolicy(Protocol):
+    def __call__(
+        self,
+        *,
+        outcome: AttemptOutcome,
+        prepared: PreparedAttempt | None,
+        publication_started_at: datetime | None,
+        check_allowance: bool,
+    ) -> bool | None: ...
+
+
+@dataclass(frozen=True)
+class FinalizationEffects:
+    release: Callable[[AttemptOutcome, FinalizationMode], None]
+    cleanup: Callable[[PreparedAttempt, str, bool, FinalizationMode], None]
+    check_handoff: HandoffPolicy
+    resolve_handoff: HandoffPolicy
+    write_outcome: Callable[[AttemptOutcome], str]
+    finish_completion: Callable[[AttemptOutcome, str, bool], None]
+    record_control: Callable[[AttemptOutcome], None]
+    handoff_owned: Callable[[], bool]
+    finish_replay: Callable[[], None]
+    workspace_held: Callable[[DirtyWorkspaceError, FinalizationMode], None]
+    report_hold: Callable[[str], None]
+    resolution_unavailable: Callable[[Exception], None]
+
+
+@dataclass(frozen=True)
+class AttemptFinalizer:
+    """Close one attempt using its checkpoint and the verdict publication supplied."""
+
+    checkpoint: AttemptCheckpoint
+    ledger: AttemptCompletionStore | None
+    attempt_state: AttemptStateStore
+    effects: FinalizationEffects
+
+    def finalize(self, request: FinalizeRequest) -> Finalized | Held:
+        """Run the closing sequence once, in its fixed order.
+
+        Order: handoff hold check, issue release, workspace cleanup, a second
+        handoff check without the publication allowance, outcome write,
+        ledger entry, completion bookkeeping, and handoff resolution. Anything
+        short of the ledger entry keeps the checkpoint, branch, and working
+        tree for recovery; a crash before the ledger entry replays safely
+        because publication, release, and accounting are idempotent. In
+        ``NORMAL`` mode a failure is returned as ``Held`` carrying the error,
+        which the live caller re-raises; recovery modes report it as text.
+        """
+
+        replayed = self.replay()
+        if replayed is not None:
+            return replayed
+
+        normal = request.mode is FinalizationMode.NORMAL
+        publication = request.publication
+        if (
+            normal
+            and publication.confirmed
+            and self.effects.check_handoff(
+                outcome=request.outcome,
+                prepared=request.prepared,
+                publication_started_at=publication.started_at,
+                check_allowance=True,
+            )
+        ):
+            return self._hold(
+                request,
+                HeldReason.HANDOFF_NOT_FULFILLED,
+                FinalizationStage.BEFORE_RELEASE,
+                "an operator handoff requires recovery",
+            )
+
+        release_error: BaseException | None = None
+        if publication.confirmed:
+            try:
+                self.effects.release(request.outcome, request.mode)
+            except BaseException as error:
+                release_error = error
+                if not normal:
+                    if not isinstance(error, Exception):
+                        raise
+                    return self._release_failed(request, error)
+
+        if request.prepared is not None:
+            try:
+                self.effects.cleanup(
+                    request.prepared,
+                    request.base_branch,
+                    request.retain_branch
+                    or not publication.confirmed
+                    or request.mode is FinalizationMode.RECOVERY_RELEASE,
+                    request.mode,
+                )
+            except DirtyWorkspaceError as error:
+                self.effects.workspace_held(error, request.mode)
+                return self._hold(
+                    request,
+                    HeldReason.CLEANUP_FAILED,
+                    FinalizationStage.CLEANUP,
+                    f"local cleanup failed ({_error_detail(error)})",
+                    release_error if normal else None,
+                )
+            except BaseException as error:
+                if not normal and not isinstance(error, Exception):
+                    raise
+                return self._hold(
+                    request,
+                    HeldReason.CLEANUP_FAILED,
+                    FinalizationStage.CLEANUP,
+                    f"local cleanup failed ({_error_detail(error)})",
+                    error,
+                )
+
+        if release_error is not None:
+            return self._release_failed(request, release_error)
+        if not publication.confirmed:
+            return self._hold(
+                request,
+                HeldReason.PUBLICATION_UNCONFIRMED,
+                FinalizationStage.BEFORE_RELEASE,
+                "publication is unconfirmed",
+            )
+        if normal and self.effects.check_handoff(
+            outcome=request.outcome,
+            prepared=None,
+            publication_started_at=publication.started_at,
+            check_allowance=False,
+        ):
+            return self._hold(
+                request,
+                HeldReason.HANDOFF_NOT_FULFILLED,
+                FinalizationStage.AFTER_CLEANUP,
+                "an operator handoff failed after cleanup",
+            )
+
+        branch = (
+            request.prepared.branch
+            if request.prepared is not None
+            else self.checkpoint.branch
+        )
+        try:
+            # Write the outcome first. A ledger entry then proves release and
+            # cleanup finished, so a restart only replays idempotent bookkeeping.
+            completed_at = self.effects.write_outcome(request.outcome)
+            if self.ledger is not None:
+                self.ledger.record(
+                    attempt_id=self.checkpoint.started_at,
+                    issue_number=self.checkpoint.issue_number,
+                    branch=branch,
+                    outcome=request.outcome,
+                )
+            self.effects.finish_completion(
+                request.outcome,
+                completed_at,
+                request.mode is FinalizationMode.RECOVERY_RELEASE,
+            )
+        except SystemExit as error:
+            if normal:
+                raise
+            return self._hold(
+                request,
+                HeldReason.ACCOUNTING_FAILED,
+                FinalizationStage.ACCOUNTING,
+                f"accounting is held ({_error_detail(error)})",
+                error,
+            )
+        except Exception as error:
+            # The live path re-raises this error, as it did before the
+            # finalizer existed, so it reports no extra retained-attempt event.
+            return self._hold(
+                request,
+                HeldReason.ACCOUNTING_FAILED,
+                FinalizationStage.ACCOUNTING,
+                f"accounting failed ({_error_detail(error)})",
+                error,
+                report=False,
+            )
+        self._resolve_handoff(
+            request.outcome,
+            prepared=None if normal else request.prepared,
+            started_at=publication.started_at,
+            check_allowance=not normal,
+        )
+        return Finalized(request.outcome)
+
+    def replay(self) -> Finalized | Held | None:
+        """Settle an already recorded attempt without replaying its remote effects.
+
+        A ledger entry proves publication, release, and cleanup finished, so a
+        crash between the ledger write and checkpoint removal only applies the
+        control accounting (keyed by the stable attempt ID, so at most once),
+        resolves a pending handoff, removes the checkpoint, and seals the
+        archive. Returns None when the attempt is not recorded yet.
+        """
+
+        previous = (
+            self.ledger.get(self.checkpoint.started_at)
+            if self.ledger is not None
+            else None
+        )
+        if previous is None:
+            return None
+
+        retained = self.attempt_state.read()
+        if retained is None or retained.started_at != previous.attempt_id:
+            return Finalized(previous.outcome)
+
+        self.effects.record_control(previous.outcome)
+        # Unlike the post-commit resolution in ``finalize``, an error here
+        # propagates: the leftover checkpoint is the last handle on retained
+        # work, so it stays until a later replay resolves the handoff.
+        resolved = self.effects.resolve_handoff(
+            outcome=previous.outcome,
+            prepared=None,
+            publication_started_at=None,
+            check_allowance=False,
+        )
+        if resolved is False and self.effects.handoff_owned():
+            detail = (
+                "A failed operator handoff owns this attempt; the branch, "
+                "checkpoint, and working tree are preserved for recovery."
+            )
+            self.effects.report_hold(detail)
+            return Held(
+                HeldReason.HANDOFF_NOT_FULFILLED, FinalizationStage.HANDOFF, detail
+            )
+
+        self.attempt_state.delete()
+        self.effects.finish_replay()
+        return Finalized(previous.outcome)
+
+    def _resolve_handoff(
+        self,
+        outcome: AttemptOutcome,
+        *,
+        prepared: PreparedAttempt | None,
+        started_at: datetime | None,
+        check_allowance: bool,
+    ) -> bool | None:
+        try:
+            return self.effects.resolve_handoff(
+                outcome=outcome,
+                prepared=prepared,
+                publication_started_at=started_at,
+                check_allowance=check_allowance,
+            )
+        except Exception as error:
+            self.effects.resolution_unavailable(error)
+            return None
+
+    def _release_failed(self, request: FinalizeRequest, error: BaseException) -> Held:
+        return self._hold(
+            request,
+            HeldReason.RELEASE_FAILED,
+            FinalizationStage.RELEASE,
+            f"issue release failed ({_error_detail(error)})",
+            error,
+        )
+
+    def _hold(
+        self,
+        request: FinalizeRequest,
+        reason: HeldReason,
+        stage: FinalizationStage,
+        detail: str,
+        error: BaseException | None = None,
+        *,
+        report: bool = True,
+    ) -> Held:
+        if report and request.mode is FinalizationMode.NORMAL:
+            self.effects.report_hold(
+                "Publication, release, or cleanup is unconfirmed, or a failed"
+                " operator handoff owns this attempt; the branch, checkpoint, "
+                "and working tree are preserved for recovery."
+            )
+        return Held(reason, stage, detail, error)
+
+
+def _error_detail(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}" if str(error) else type(error).__name__

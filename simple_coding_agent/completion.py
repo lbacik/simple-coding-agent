@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -52,6 +53,67 @@ class ReviewEvidence:
 
     findings: tuple[ReviewFinding, ...]
     repair_cycles: int
+    collected: bool = False
+
+
+#: Fenced ``review-findings`` block the model writes as its final review
+#: aggregation. The last such block in the main-thread text is the collected
+#: report; anything elsewhere is not parsed.
+_REVIEW_FINDINGS_FENCE = re.compile(
+    r"```\s*review-findings\s*\n(.*?)```", re.DOTALL | re.IGNORECASE
+)
+
+#: Block bodies that mean "the review ran and found nothing".
+_REVIEW_FINDINGS_NONE = frozenset({"none", "no findings", "all clear"})
+
+
+def parse_review_findings(text: object) -> tuple[ReviewFinding, ...] | None:
+    """Parse the collected ``review-findings`` block from final model text.
+
+    The main thread's final message is the auditable aggregation of the
+    ``code-review`` skill: after invoking the skill the model reports its
+    final findings in a fenced block such as::
+
+        ```review-findings
+        - must-fix: data race in the token ledger
+        - suggestion: rename for clarity
+        ```
+
+    or a block containing only ``none`` when the review found nothing.
+    Returns the parsed findings (``()`` for an explicit all-clear), or
+    ``None`` when no block was collected: no block, an empty message, or a
+    block with no parseable ``severity: summary`` lines. The ``None`` case
+    must never render as an all-clear downstream.
+    """
+
+    if not isinstance(text, str) or not text.strip():
+        return None
+    matches = list(_REVIEW_FINDINGS_FENCE.finditer(text))
+    if not matches:
+        return None
+    block = matches[-1].group(1).strip()
+    if not block or block.lower() in _REVIEW_FINDINGS_NONE:
+        return ()
+    findings: list[ReviewFinding] = []
+    for raw_line in block.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(("-", "*")):
+            line = line[1:].strip()
+        if ":" not in line:
+            continue
+        severity_raw, summary = line.split(":", 1)
+        severity = (
+            severity_raw.strip().lower().replace("_", "-").replace(" ", "-")
+        )
+        summary = " ".join(summary.split())
+        if not severity or not summary:
+            continue
+        findings.append(ReviewFinding(severity, summary))
+    if not findings:
+        return None
+    return tuple(findings)
 
 
 def final_check_dirty_reason(paths: Sequence[str]) -> str:
@@ -127,7 +189,7 @@ def _tail_stream(output: object, *, limit: int = _BASELINE_PROMPT_STREAM_LIMIT) 
 
 
 def _build_baseline_failure_section(
-    baseline: object, *, after_conflict_resolution: bool = False
+    baseline: object, *, after_conflict_resolution: bool = False, fresh_tolerated: bool = False
 ) -> str:
     """Render a red baseline for the continuation starting prompt.
 
@@ -139,7 +201,10 @@ def _build_baseline_failure_section(
     The ``after_conflict_resolution`` form describes a deferred baseline that
     failed on the resolved branch (used by
     :func:`deferred_baseline_failed_reason`); the default form describes a
-    pre-model baseline that failed before the attempt started.
+    pre-model baseline that failed before the attempt started. The
+    ``fresh_tolerated`` form describes a red baseline on a fresh
+    fix-the-baseline attempt: the failure comes from the base branch itself,
+    not from earlier attempt commits.
     """
 
     header = "## Baseline check failure (fix before finishing)\n\n"
@@ -152,6 +217,18 @@ def _build_baseline_failure_section(
             "The conflicts are resolved, so the next round must start by making"
             " this check pass on the resolved branch: fix the underlying"
             " failure as part of that attempt rather than working around it."
+        )
+    elif fresh_tolerated:
+        header += (
+            "The baseline check — the same gate the final check uses — failed on the "
+            "base branch before this attempt started"
+        )
+        instruction = (
+            "This is a fresh attempt starting on a red baseline, so the failure "
+            "comes from the base branch itself rather than from earlier attempt "
+            "commits. You must pass this check before the work is considered done: "
+            "fix the underlying failure as part of this attempt rather than working "
+            "around it."
         )
     else:
         header += (
@@ -210,6 +287,7 @@ class VerificationRunner:
         working_directory: Path,
         *,
         continuation: bool = False,
+        tolerate_red_baseline: bool = False,
     ) -> PreparationEvidence:
         """Run setup and, only after success, an uncached baseline check."""
 
@@ -225,7 +303,7 @@ class VerificationRunner:
             self._baseline_passed = False
             return PreparationEvidence(setup=setup, baseline=None)
         baseline = self._run_check(profile, working_directory)
-        self._baseline_passed = baseline.succeeded or continuation
+        self._baseline_passed = baseline.succeeded or continuation or tolerate_red_baseline
         return PreparationEvidence(setup=setup, baseline=baseline)
 
     def mark_review_complete(
@@ -285,6 +363,7 @@ class CompletionEvaluator:
         continuation: bool = False,
         final_check_dirty_paths: Sequence[str] | None = None,
         deferred_baseline_failed: bool = False,
+        tolerate_red_baseline: bool = False,
     ) -> CompletionDecision:
         """Classify observed evidence; a local pass is eligibility, not completion."""
 
@@ -304,7 +383,7 @@ class CompletionEvaluator:
                 "Baseline check was not observed.",
                 commit_count,
             )
-        if not baseline.succeeded and not continuation:
+        if not baseline.succeeded and not continuation and not tolerate_red_baseline:
             return _decision(
                 AttemptOutcome.INCOMPLETE,
                 "Baseline check failed before model execution.",

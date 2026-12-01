@@ -62,6 +62,9 @@ with it.
   `elapsed_seconds`/`timeout_seconds`, and `cost_usd`: the attempt's cost
   so far while the model runs, frozen at its final value after model
   execution ends like the other `current_attempt` figures.
+  `context.window` and `context.auto_compact_threshold` are the window the CLI
+  actually uses: `configured` when `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is set,
+  `sdk_assumed` (currently 200000) otherwise.
 - `last_finished` (`attempt_id`, `issue_number`, `issue_title`, `outcome`,
   `finished_at`, `budget_used`, `turns`, `cost_usd`, `pull_request: {number,
   url} | null`) is held in memory, updated at finalisation, and seeded at

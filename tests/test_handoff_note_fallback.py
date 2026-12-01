@@ -11,12 +11,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from simple_coding_agent.completion import AttemptOutcome
-from simple_coding_agent.lifecycle import (
-    _build_emergency_handoff_note,
-    _extract_recovered_handoff_note,
-    _is_complete_handoff_note,
-    _recovered_note_names_expected_work,
-    _validate_handoff_note,
+from simple_coding_agent.handoff_note import (
+    build_emergency_handoff_note as _build_emergency_handoff_note,
+    extract_recovered_handoff_note as _extract_recovered_handoff_note,
+    is_complete_handoff_note as _is_complete_handoff_note,
+    recovered_note_names_expected_work as _recovered_note_names_expected_work,
+    validate_handoff_note as _validate_handoff_note,
 )
 from simple_coding_agent.model_execution import (
     ModelExecution,
@@ -360,6 +360,23 @@ def test_recovered_block_must_name_the_expected_work_commit(tmp_path: Path) -> N
     assert _recovered_note_names_expected_work(prefix, expected, tmp_path) is True
     stale = _note_body(started_at="x", last_work_commit="deadbeef1234abcd")
     assert _recovered_note_names_expected_work(stale, expected, tmp_path) is False
+
+
+def test_recovered_block_with_trailing_annotation_names_expected_work(
+    tmp_path: Path,
+) -> None:
+    expected = "commit-0007"
+    annotated = _note_body(
+        started_at="x", last_work_commit=f"{expected} (sealed)"
+    )
+    assert _recovered_note_names_expected_work(annotated, expected, tmp_path) is True
+    annotated_prefix = _note_body(
+        started_at="x", last_work_commit=f"{expected[:9]} (extra text)"
+    )
+    assert (
+        _recovered_note_names_expected_work(annotated_prefix, expected, tmp_path)
+        is True
+    )
 
 
 # ---------------------------------------------------------------------------
