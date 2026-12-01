@@ -66,6 +66,20 @@ _REVIEW_FINDINGS_FENCE = re.compile(
 #: Block bodies that mean "the review ran and found nothing".
 _REVIEW_FINDINGS_NONE = frozenset({"none", "no findings", "all clear"})
 
+#: Trailing note marking a finding the model already fixed in this run, e.g.
+#: ``data race (fixed: guarded ledger)`` or ``tag dropped (resolved: set tag)``.
+#: Such notes are a defensive backstop for the starting-prompt instruction
+#: that resolved findings are never reported as ``must-fix``: a ``must-fix``
+#: line ending in one of these notes is kept in the review evidence but does
+#: not block completion.
+_RESOLVED_FINDING_SUFFIX = re.compile(r"\(\s*(?:fixed|resolved)\b[^)]*\)\s*$", re.IGNORECASE)
+
+
+def is_resolved_finding_summary(summary: str) -> bool:
+    """Return whether a finding summary carries a trailing resolved note."""
+
+    return bool(_RESOLVED_FINDING_SUFFIX.search(summary.strip()))
+
 
 def parse_review_findings(text: object) -> tuple[ReviewFinding, ...] | None:
     """Parse the collected ``review-findings`` block from final model text.
@@ -84,6 +98,11 @@ def parse_review_findings(text: object) -> tuple[ReviewFinding, ...] | None:
     ``None`` when no block was collected: no block, an empty message, or a
     block with no parseable ``severity: summary`` lines. The ``None`` case
     must never render as an all-clear downstream.
+
+    A ``must-fix`` line whose summary ends in a trailing ``(fixed ...)`` or
+    ``(resolved ...)`` note stays in the returned findings so the review
+    evidence keeps it, but :class:`CompletionEvaluator` treats it as
+    non-blocking (see :func:`is_resolved_finding_summary`).
     """
 
     if not isinstance(text, str) or not text.strip():
@@ -476,7 +495,12 @@ class CompletionEvaluator:
                 "Acceptance criteria are not satisfied.",
                 commit_count,
             )
-        blocking = tuple(finding for finding in review.findings if finding.severity in self._blocking_severities)
+        blocking = tuple(
+            finding
+            for finding in review.findings
+            if finding.severity in self._blocking_severities
+            and not is_resolved_finding_summary(finding.summary)
+        )
         if blocking:
             return _decision(
                 AttemptOutcome.INCOMPLETE, "Final review has blocking findings.", commit_count
