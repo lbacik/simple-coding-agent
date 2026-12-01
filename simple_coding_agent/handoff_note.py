@@ -17,7 +17,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from simple_coding_agent.git_workspace import (
     AttemptCommit,
@@ -25,14 +25,13 @@ from simple_coding_agent.git_workspace import (
     handoff_note_relpath,
 )
 from simple_coding_agent.attempt_workspace import AttemptWorkspace
-from simple_coding_agent.model_execution import (
-    ToolCallRecord,
-    expected_handoff_last_work_commit,
-)
-from simple_coding_agent.completion import _select_failed_command
+from simple_coding_agent.completion import command_failure_detail
+
+if TYPE_CHECKING:
+    from simple_coding_agent.model_execution import ToolCallRecord
 
 #: The handoff-note reason an operator ``handoff now`` request requires.
-_OPERATOR_HANDOFF_REASON = "operator_request"
+OPERATOR_HANDOFF_REASON = "operator_request"
 
 # ``cost_soft_threshold`` is the legacy name of ``token_soft_threshold``: it is
 # still accepted when reading old notes, but new notes never use it.
@@ -83,7 +82,7 @@ _RUNTIME_WRITTEN_MARKER = "written by the runtime"
 #: response. It must not contain ``_RUNTIME_WRITTEN_MARKER``: a recovered
 #: note carries the model's own assessment and still counts as a complete
 #: note for later rounds' previous-note lookup.
-_RECOVERED_NOTE_PROVENANCE = (
+RECOVERED_NOTE_PROVENANCE = (
     "Recovered by the runtime from the model's final response: the model "
     "wrote this note but did not commit it."
 )
@@ -93,7 +92,7 @@ _RECOVERED_NOTE_PROVENANCE = (
 _FENCED_BLOCK_PATTERN = re.compile(r"```[^\n]*\n?(.*?)```", re.DOTALL)
 
 
-def _emit_handoff_note_events(
+def emit_handoff_note_events(
     event_log: Callable[..., None],
     issue_number: int,
     validation: _HandoffNoteValidation,
@@ -133,7 +132,7 @@ def _emit_handoff_note_events(
         )
 
 
-def _read_handoff_note(working_directory: Path, issue_number: int) -> str:
+def read_handoff_note(working_directory: Path, issue_number: int) -> str:
     """Read the model-authored handoff note verbatim, for the result comment.
 
     The comment copy is the durable, human-visible record; the file on the
@@ -149,7 +148,7 @@ def _read_handoff_note(working_directory: Path, issue_number: int) -> str:
         return "Handoff was requested, but the handoff note file could not be read."
 
 
-def _classify_handoff_reason(execution: object) -> str:
+def classify_handoff_reason(execution: object) -> str:
     """Classify the emergency handoff note reason from structured signals.
 
     The latched token hard-ceiling flag wins over every terminal signal; the
@@ -189,7 +188,7 @@ def _classify_handoff_reason(execution: object) -> str:
     return "cost_hard_limit"
 
 
-def _extract_recovered_handoff_note(
+def extract_recovered_handoff_note(
     last_assistant_text: object, issue_number: int, attempt_id: str
 ) -> str | None:
     """The first fenced block reading as this attempt's handoff note, if any.
@@ -207,7 +206,7 @@ def _extract_recovered_handoff_note(
         block = match.group(1).strip()
         if not block:
             continue
-        fields = _parse_handoff_note_fields(block)
+        fields = parse_handoff_note_fields(block)
         if fields.get("title_issue") != want:
             continue
         if fields.get("issue") != want:
@@ -233,12 +232,12 @@ def _last_work_commit_token(value: str) -> str:
     return parts[0] if parts else ""
 
 
-def _recovered_note_names_expected_work(
+def recovered_note_names_expected_work(
     block: str, expected_revision: str, working_directory: Path
 ) -> bool:
     """Whether ``block`` names the preserved work beneath the note commit.
 
-    Mirrors the ``last_work_commit`` half of ``_validate_handoff_note`` (which
+    Mirrors the ``last_work_commit`` half of ``validate_handoff_note`` (which
     stays unchanged): an exact prefix of at least 7 characters, or a
     transcription slip within two edits that names no real commit. A stale
     value naming a real (older) commit stays rejected, so the caller falls
@@ -247,7 +246,7 @@ def _recovered_note_names_expected_work(
     """
 
     last_work_commit = _last_work_commit_token(
-        _parse_handoff_note_fields(block).get("last_work_commit", "")
+        parse_handoff_note_fields(block).get("last_work_commit", "")
     )
     if expected_revision.startswith(last_work_commit) and len(last_work_commit) >= 7:
         return True
@@ -260,7 +259,7 @@ def _recovered_note_names_expected_work(
     )
 
 
-def _is_complete_handoff_note(content: str, issue_number: int) -> bool:
+def is_complete_handoff_note(content: str, issue_number: int) -> bool:
     """Whether ``content`` is a complete note of an earlier round for this issue.
 
     Complete means it parses with a matching title and ``issue`` field and
@@ -268,7 +267,7 @@ def _is_complete_handoff_note(content: str, issue_number: int) -> bool:
     evidence, never a continuation-ready assessment.
     """
 
-    fields = _parse_handoff_note_fields(content)
+    fields = parse_handoff_note_fields(content)
     return (
         fields.get("title_issue") == str(issue_number)
         and fields.get("issue") == str(issue_number)
@@ -276,7 +275,7 @@ def _is_complete_handoff_note(content: str, issue_number: int) -> bool:
     )
 
 
-def _previous_complete_note(
+def previous_complete_note(
     workspace: AttemptWorkspace,
     prepared: PreparedAttempt,
     issue_number: int,
@@ -305,14 +304,14 @@ def _previous_complete_note(
             if unreadable is None:
                 unreadable = commit.revision
             continue
-        if _is_complete_handoff_note(content, issue_number):
+        if is_complete_handoff_note(content, issue_number):
             return _PreviousCompleteNote(revision=commit.revision, content=content)
     if unreadable is not None:
         return _PreviousCompleteNote(revision=unreadable, content=None)
     return None
 
 
-def _build_emergency_handoff_note(
+def build_emergency_handoff_note(
     *,
     issue_number: int,
     started_at: str,
@@ -336,7 +335,7 @@ def _build_emergency_handoff_note(
     """Render the runtime-written handoff note for a limit stop without a model note.
 
     The title and four header fields are exactly as before so
-    ``_validate_handoff_note`` still passes; every section below them
+    ``validate_handoff_note`` still passes; every section below them
     degrades to ``"not available"`` / ``"none recorded"`` / ``"none"``
     instead of failing when a fact is missing.
     """
@@ -532,7 +531,7 @@ def _emergency_check_state(baseline_result: object | None) -> str:
                 f"passed (exit {getattr(baseline_result, 'exit_code', None)})"
             )
         elif succeeded is False:
-            baseline_block = f"failed: {_command_failure_detail(baseline_result)}"
+            baseline_block = f"failed: {command_failure_detail(baseline_result)}"
         else:
             baseline_block = "not available"
     return (
@@ -640,7 +639,7 @@ def _elapsed_value(value: object) -> str:
     return f"{value}s"
 
 
-def _main_thread_handoff_invoked(skill_events: object) -> bool:
+def main_thread_handoff_invoked(skill_events: object) -> bool:
     """Whether the ``handoff`` skill was invoked in the main thread."""
 
     events = skill_events if isinstance(skill_events, (list, tuple)) else ()
@@ -651,10 +650,12 @@ def _main_thread_handoff_invoked(skill_events: object) -> bool:
     )
 
 
-def _last_check_call(
+def last_check_call(
     bash_calls: Sequence[ToolCallRecord], check_commands: Sequence[str]
 ) -> ToolCallRecord | None:
     """The last Bash call whose command contains a profile ``check`` command."""
+
+    from simple_coding_agent.model_execution import ToolCallRecord as _ToolCallRecord
 
     checks = tuple(
         command
@@ -664,25 +665,15 @@ def _last_check_call(
     if not checks:
         return None
     for record in reversed(list(bash_calls)):
-        command = record.command if isinstance(record, ToolCallRecord) else ""
+        command = record.command if isinstance(record, _ToolCallRecord) else ""
         if any(check in command for check in checks):
             return record
     return None
 
 
-def _command_failure_detail(result: object, *, limit: int = 4000) -> str:
-    """Surface the failing command and its output for the live event stream."""
-
-    failed = _select_failed_command(result)
-    if failed is None:
-        return "timed out before any command ran"
-    stderr = (getattr(failed, "stderr", "") or "").strip()
-    output = stderr or (getattr(failed, "stdout", "") or "").strip()
-    detail = f"`{getattr(failed, 'command', '')}` (exit {getattr(failed, 'exit_code', None)}): {output}"
-    return detail[:limit]
 
 
-def _git_diff_stat(
+def git_diff_stat(
     working_directory: Path, base_revision: str, endpoint: str
 ) -> str | None:
     """Best-effort ``git diff --stat`` for the emergency note; ``None`` when unavailable."""
@@ -798,6 +789,37 @@ def _resolves_to_commit(working_directory: Path, value: str) -> bool:
     return completed.returncode == 0
 
 
+def expected_handoff_last_work_commit(
+    commit_revisions_newest_first: Sequence[str],
+    note_revisions: Collection[str],
+    base_revision: str,
+    *,
+    start: int = 0,
+) -> str:
+    """The work commit a handoff note at ``start`` must name.
+
+    Newest-first ``commit_revisions_newest_first`` is walked from ``start``,
+    skipping the unbroken run of this attempt's note-only ``note_revisions``;
+    the first revision outside the run is the expected ``last_work_commit``,
+    or ``base_revision`` when the run reaches the base. The walk is the same
+    rule ``validate_handoff_note`` applies beneath the newest note
+    commit (there ``start`` is the note's index plus one); the snapshot
+    pre-fill calls it with ``start=0`` for a note that would sit on top of
+    HEAD, so the prompt and the validator cannot disagree.
+    """
+
+    notes = set(note_revisions)
+    cursor = start
+    while (
+        cursor < len(commit_revisions_newest_first)
+        and commit_revisions_newest_first[cursor] in notes
+    ):
+        cursor += 1
+    if cursor < len(commit_revisions_newest_first):
+        return commit_revisions_newest_first[cursor]
+    return base_revision
+
+
 def _this_attempt_note_commit_revisions(
     workspace: AttemptWorkspace,
     prepared: PreparedAttempt,
@@ -834,7 +856,7 @@ def _this_attempt_note_commit_revisions(
     return frozenset(run)
 
 
-def _validate_handoff_note(
+def validate_handoff_note(
     note_commit: AttemptCommit | None,
     commits: Sequence[AttemptCommit],
     issue_number: int,
@@ -872,7 +894,7 @@ def _validate_handoff_note(
             "Handoff was requested, but the handoff note file could not be read "
             "from the committed branch state.",
         )
-    fields = _parse_handoff_note_fields(text)
+    fields = parse_handoff_note_fields(text)
     # ``started_at`` is the attempt id owned by the runner: it is
     # informational, never a gate. A missing or malformed value produces a
     # warning carried alongside the verdict instead of rejecting the note.
@@ -969,7 +991,51 @@ def _validate_handoff_note(
     )
 
 
-def _parse_handoff_note_fields(text: str) -> dict[str, str]:
+_VALIDATION_UNSET: Any = object()
+
+
+def validate_handoff_note_for_attempt(
+    workspace: AttemptWorkspace,
+    prepared: PreparedAttempt,
+    issue_number: int,
+    attempt_id: str,
+    commits: Sequence[AttemptCommit] | None = None,
+    *,
+    note_commit: AttemptCommit | None | Any = _VALIDATION_UNSET,
+) -> _HandoffNoteValidation:
+    """Validate the committed handoff note for one attempt in a single call.
+
+    The workspace supplies every low-level argument the validator needs:
+    the note commit, the added commits, the working directory, the base
+    revision, and this attempt's note-run revisions. Callers pass what they
+    already hold (the workspace, the prepared attempt, the issue number and
+    the attempt id, plus the added commits when already fetched); anything
+    not given is read from the workspace so the four lifecycle call sites
+    share this one interface.
+    """
+
+    if commits is None:
+        commits = workspace.commits_added(prepared)
+    if note_commit is _VALIDATION_UNSET:
+        note_commit = workspace.handoff_note_commit(
+            prepared, issue_number, attempt_id=attempt_id
+        )
+    working_directory = workspace.working_directory
+    base_revision = prepared.base_revision
+    note_commit_revisions = _this_attempt_note_commit_revisions(
+        workspace, prepared, issue_number, attempt_id
+    )
+    return validate_handoff_note(
+        note_commit,
+        commits,
+        issue_number,
+        working_directory,
+        base_revision,
+        note_commit_revisions=note_commit_revisions,
+    )
+
+
+def parse_handoff_note_fields(text: str) -> dict[str, str]:
     fields: dict[str, str] = {}
     for line in text.splitlines():
         title_match = _HANDOFF_NOTE_TITLE_PATTERN.match(line)
@@ -990,65 +1056,19 @@ def _is_iso8601(value: str) -> bool:
         return False
     return True
 
-# ---------------------------------------------------------------------------
-# Public interface: every rule above is also available without the leading
-# underscore so callers need not reach into private names. The private names
-# stay as the canonical definitions to keep existing imports working.
-# ---------------------------------------------------------------------------
-
-ALLOWED_HANDOFF_REASONS = _ALLOWED_HANDOFF_REASONS
-OPERATOR_HANDOFF_REASON = _OPERATOR_HANDOFF_REASON
-EMERGENCY_TOOL_TRAIL_LIMIT = _EMERGENCY_TOOL_TRAIL_LIMIT
-EMERGENCY_FILE_LIST_LIMIT = _EMERGENCY_FILE_LIST_LIMIT
-EMERGENCY_ASSISTANT_TEXT_LIMIT = _EMERGENCY_ASSISTANT_TEXT_LIMIT
-EMERGENCY_PREVIOUS_NOTE_LIMIT = _EMERGENCY_PREVIOUS_NOTE_LIMIT
-PREVIOUS_NOTE_ATTEMPT_ID = _PREVIOUS_NOTE_ATTEMPT_ID
-RUNTIME_WRITTEN_MARKER = _RUNTIME_WRITTEN_MARKER
-RECOVERED_NOTE_PROVENANCE = _RECOVERED_NOTE_PROVENANCE
-FENCED_BLOCK_PATTERN = _FENCED_BLOCK_PATTERN
-HANDOFF_NOTE_TITLE_PATTERN = _HANDOFF_NOTE_TITLE_PATTERN
-HANDOFF_NOTE_FIELD_PATTERN = _HANDOFF_NOTE_FIELD_PATTERN
-
-PreviousCompleteNote = _PreviousCompleteNote
-HandoffNoteValidation = _HandoffNoteValidation
-
-command_failure_detail = _command_failure_detail
-git_diff_stat = _git_diff_stat
-last_check_call = _last_check_call
-emit_handoff_note_events = _emit_handoff_note_events
-read_handoff_note = _read_handoff_note
-classify_handoff_reason = _classify_handoff_reason
-extract_recovered_handoff_note = _extract_recovered_handoff_note
-recovered_note_names_expected_work = _recovered_note_names_expected_work
-is_complete_handoff_note = _is_complete_handoff_note
-previous_complete_note = _previous_complete_note
-build_emergency_handoff_note = _build_emergency_handoff_note
-parse_handoff_note_fields = _parse_handoff_note_fields
-validate_handoff_note = _validate_handoff_note
-this_attempt_note_commit_revisions = _this_attempt_note_commit_revisions
-main_thread_handoff_invoked = _main_thread_handoff_invoked
-
-
 def is_operator_request_note(text: str) -> bool:
     """Whether ``text`` cites the operator-request reason."""
 
-    return _parse_handoff_note_fields(text).get("reason") == _OPERATOR_HANDOFF_REASON
+    return parse_handoff_note_fields(text).get("reason") == OPERATOR_HANDOFF_REASON
 
 
 __all__ = [
-    "ALLOWED_HANDOFF_REASONS",
     "OPERATOR_HANDOFF_REASON",
-    "PreviousCompleteNote",
-    "HandoffNoteValidation",
-    "FENCED_BLOCK_PATTERN",
-    "HANDOFF_NOTE_TITLE_PATTERN",
-    "HANDOFF_NOTE_FIELD_PATTERN",
-    "RUNTIME_WRITTEN_MARKER",
     "RECOVERED_NOTE_PROVENANCE",
     "build_emergency_handoff_note",
     "classify_handoff_reason",
-    "command_failure_detail",
     "emit_handoff_note_events",
+    "expected_handoff_last_work_commit",
     "extract_recovered_handoff_note",
     "git_diff_stat",
     "is_complete_handoff_note",
@@ -1059,7 +1079,6 @@ __all__ = [
     "previous_complete_note",
     "read_handoff_note",
     "recovered_note_names_expected_work",
-    "this_attempt_note_commit_revisions",
     "validate_handoff_note",
+    "validate_handoff_note_for_attempt",
 ]
-

@@ -18,9 +18,7 @@ from simple_coding_agent.completion import (
 from simple_coding_agent.config import RepositoryProfile
 from simple_coding_agent.github_tracker import Assignment, Claim, TrackerIssue
 from simple_coding_agent.git_workspace import PreparedAttempt, RebaseConflictError
-from simple_coding_agent.handoff_note import (
-    command_failure_detail as _command_failure_detail,
-)
+from simple_coding_agent.completion import command_failure_detail
 from simple_coding_agent.lifecycle import (
     ModelAttemptRunner,
     _build_starting_prompt,
@@ -1553,7 +1551,7 @@ def test_setup_failure_emits_completion_decided(tmp_path: Path) -> None:
 def test_command_failure_detail_prefers_stderr_over_stdout() -> None:
     """Non-empty stderr keeps the historic detail exactly (no stdout mixing)."""
 
-    detail = _command_failure_detail(
+    detail = command_failure_detail(
         failed_baseline(command="ruff check", exit_code=1, stdout="noise", stderr="boom")
     )
 
@@ -1564,7 +1562,7 @@ def test_command_failure_detail_prefers_stderr_over_stdout() -> None:
 def test_command_failure_detail_falls_back_to_stdout_when_stderr_empty() -> None:
     """Stdout-only tools (ruff, linters) still surface their findings."""
 
-    detail = _command_failure_detail(
+    detail = command_failure_detail(
         failed_baseline(
             command="ruff check",
             exit_code=1,
@@ -1577,7 +1575,7 @@ def test_command_failure_detail_falls_back_to_stdout_when_stderr_empty() -> None
 
 
 def test_command_failure_detail_with_no_output_keeps_command_and_code() -> None:
-    detail = _command_failure_detail(
+    detail = command_failure_detail(
         failed_baseline(command="ruff check", exit_code=1, stdout="", stderr="")
     )
 
@@ -1585,7 +1583,7 @@ def test_command_failure_detail_with_no_output_keeps_command_and_code() -> None:
 
 
 def test_command_failure_detail_respects_limit_on_stdout_fallback() -> None:
-    detail = _command_failure_detail(
+    detail = command_failure_detail(
         failed_baseline(
             command="ruff check",
             exit_code=1,

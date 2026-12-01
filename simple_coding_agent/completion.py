@@ -155,7 +155,7 @@ def deferred_baseline_failed_reason(baseline: object | None) -> str:
     )
 
 
-def _select_failed_command(result: object):
+def select_failed_command(result: object):
     """Return the command execution the failure detail blames.
 
     The first command with a non-zero exit wins; when every command exited
@@ -168,6 +168,18 @@ def _select_failed_command(result: object):
     if failed is None and commands:
         failed = commands[-1]
     return failed
+
+
+def command_failure_detail(result: object, *, limit: int = 4000) -> str:
+    """Surface the failing command and its output for the live event stream."""
+
+    failed = select_failed_command(result)
+    if failed is None:
+        return "timed out before any command ran"
+    stderr = (getattr(failed, "stderr", "") or "").strip()
+    output = stderr or (getattr(failed, "stdout", "") or "").strip()
+    detail = f"`{getattr(failed, 'command', '')}` (exit {getattr(failed, 'exit_code', None)}): {output}"
+    return detail[:limit]
 
 
 #: Per-stream cap for baseline failure output quoted in the model starting
@@ -241,7 +253,7 @@ def _build_baseline_failure_section(
             "fix the underlying failure as part of this attempt rather than working "
             "around it."
         )
-    failed = _select_failed_command(baseline)
+    failed = select_failed_command(baseline)
     if failed is None:
         return f"{header} (it timed out before any command ran).\n\n{instruction}"
     command = getattr(failed, "command", "")

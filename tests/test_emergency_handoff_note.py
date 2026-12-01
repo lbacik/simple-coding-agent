@@ -16,9 +16,9 @@ from claude_agent_sdk import AssistantMessage, TextBlock
 
 from simple_coding_agent.config import RuntimeConfig
 from simple_coding_agent.git_workspace import PreparedAttempt
-from simple_coding_agent.lifecycle import (
-    _build_emergency_handoff_note,
-    _validate_handoff_note,
+from simple_coding_agent.handoff_note import (
+    build_emergency_handoff_note,
+    validate_handoff_note,
 )
 from simple_coding_agent.model_execution import (
     ModelExecution,
@@ -97,7 +97,7 @@ def _validate_note(
     note_commit = workspace.handoff_note_commit(
         prepared, issue_number, attempt_id="unused"
     )
-    return _validate_handoff_note(
+    return validate_handoff_note(
         note_commit,
         commits,
         issue_number,
@@ -127,7 +127,7 @@ def test_builder_renders_all_sections_in_order_and_validates(tmp_path: Path) -> 
     )
     assert seal is not None
 
-    note = _build_emergency_handoff_note(
+    note = build_emergency_handoff_note(
         issue_number=24,
         started_at=STARTED_AT,
         reason="token_hard_ceiling",
@@ -187,7 +187,7 @@ def test_builder_bounds_tool_trail_files_and_assistant_text() -> None:
     )
     files = tuple(f"{index:02d}.py" for index in range(60))
 
-    note = _build_emergency_handoff_note(
+    note = build_emergency_handoff_note(
         issue_number=24,
         started_at=STARTED_AT,
         reason="turn_limit",
@@ -214,7 +214,7 @@ def test_builder_bounds_tool_trail_files_and_assistant_text() -> None:
 
 
 def test_builder_degrades_gracefully_and_still_validates(tmp_path: Path) -> None:
-    note = _build_emergency_handoff_note(
+    note = build_emergency_handoff_note(
         issue_number=24,
         started_at=STARTED_AT,
         reason="cost_hard_limit",
@@ -235,7 +235,7 @@ def test_builder_degrades_gracefully_and_still_validates(tmp_path: Path) -> None
 def test_builder_ignores_hostile_free_text_when_validating(tmp_path: Path) -> None:
     """Free model text must never be misread as a note header field."""
 
-    note = _build_emergency_handoff_note(
+    note = build_emergency_handoff_note(
         issue_number=24,
         started_at=STARTED_AT,
         reason="turn_limit",
@@ -447,7 +447,7 @@ def test_token_budget_carries_budget_turns_and_elapsed(tmp_path: Path) -> None:
 
 
 def test_handoff_skill_invoked_marks_last_intent() -> None:
-    note = _build_emergency_handoff_note(
+    note = build_emergency_handoff_note(
         issue_number=24,
         started_at=STARTED_AT,
         reason="turn_limit",
@@ -461,7 +461,7 @@ def test_handoff_skill_invoked_marks_last_intent() -> None:
         SkillEvent(phase="PreToolUse", name="handoff", agent_id=None,
                    timestamp=STARTED_AT),
     )
-    from simple_coding_agent.lifecycle import _main_thread_handoff_invoked
+    from simple_coding_agent.handoff_note import main_thread_handoff_invoked
 
-    assert _main_thread_handoff_invoked(events) is True
-    assert _main_thread_handoff_invoked(()) is False
+    assert main_thread_handoff_invoked(events) is True
+    assert main_thread_handoff_invoked(()) is False

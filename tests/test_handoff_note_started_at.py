@@ -13,9 +13,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from simple_coding_agent.git_workspace import AttemptCommit
-from simple_coding_agent.lifecycle import (
-    _emit_handoff_note_events,
-    _validate_handoff_note,
+from simple_coding_agent.handoff_note import (
+    emit_handoff_note_events,
+    validate_handoff_note,
 )
 from simple_coding_agent.model_execution import (
     _cost_handoff_followup_prompt,
@@ -83,7 +83,7 @@ def _validate(
         if note_commit is not None
         else []
     )
-    return _validate_handoff_note(
+    return validate_handoff_note(
         note_commit,
         commits,
         ISSUE_NUMBER,
@@ -202,7 +202,7 @@ def test_started_at_warning_emits_warning_event(tmp_path: Path) -> None:
     _write_note(tmp_path, started_at=MALFORMED_STARTED_AT)
     recorder = _EventRecorder()
 
-    _emit_handoff_note_events(recorder, ISSUE_NUMBER, _validate(tmp_path))
+    emit_handoff_note_events(recorder, ISSUE_NUMBER, _validate(tmp_path))
 
     assert recorder.events == [
         (
@@ -218,7 +218,7 @@ def test_clean_note_emits_no_events(tmp_path: Path) -> None:
     _write_note(tmp_path, started_at=ATTEMPT_ID)
     recorder = _EventRecorder()
 
-    _emit_handoff_note_events(recorder, ISSUE_NUMBER, _validate(tmp_path))
+    emit_handoff_note_events(recorder, ISSUE_NUMBER, _validate(tmp_path))
 
     assert recorder.events == []
 
@@ -228,7 +228,7 @@ def test_rejected_note_emits_rejected_event_with_reason(tmp_path: Path) -> None:
     recorder = _EventRecorder()
 
     validation = _validate(tmp_path)
-    _emit_handoff_note_events(recorder, ISSUE_NUMBER, validation)
+    emit_handoff_note_events(recorder, ISSUE_NUMBER, validation)
 
     assert recorder.events == [
         ("handoff_note_rejected", validation.reason, "WARNING", ISSUE_NUMBER)
@@ -242,7 +242,7 @@ def test_rejected_note_with_bad_started_at_emits_both_events(
     recorder = _EventRecorder()
 
     validation = _validate(tmp_path)
-    _emit_handoff_note_events(recorder, ISSUE_NUMBER, validation)
+    emit_handoff_note_events(recorder, ISSUE_NUMBER, validation)
 
     assert [event for event, _, _, _ in recorder.events] == [
         "handoff_note_started_at_invalid",

@@ -214,26 +214,22 @@ def expected_handoff_last_work_commit(
 ) -> str:
     """The work commit a handoff note at ``start`` must name.
 
-    Newest-first ``commit_revisions_newest_first`` is walked from ``start``,
-    skipping the unbroken run of this attempt's note-only ``note_revisions``;
-    the first revision outside the run is the expected ``last_work_commit``,
-    or ``base_revision`` when the run reaches the base. The walk is the same
-    rule ``lifecycle._validate_handoff_note`` applies beneath the newest note
-    commit (there ``start`` is the note's index plus one); the snapshot
+    Canonical logic lives in :mod:`simple_coding_agent.handoff_note`; this
+    wrapper keeps the historic import path working and delegates so the
+    prompt pre-fill and the validator cannot disagree. The walk is the same
+    rule ``handoff_note.validate_handoff_note`` applies beneath the newest
+    note commit (there ``start`` is the note's index plus one); the snapshot
     pre-fill calls it with ``start=0`` for a note that would sit on top of
-    HEAD, so the prompt and the validator cannot disagree.
+    HEAD.
     """
 
-    notes = set(note_revisions)
-    cursor = start
-    while (
-        cursor < len(commit_revisions_newest_first)
-        and commit_revisions_newest_first[cursor] in notes
-    ):
-        cursor += 1
-    if cursor < len(commit_revisions_newest_first):
-        return commit_revisions_newest_first[cursor]
-    return base_revision
+    from simple_coding_agent.handoff_note import (
+        expected_handoff_last_work_commit as _canonical,
+    )
+
+    return _canonical(
+        commit_revisions_newest_first, note_revisions, base_revision, start=start
+    )
 
 
 def _attempt_start_epoch_seconds(attempt_id: str | None) -> int | None:
@@ -272,7 +268,8 @@ def _token_this_attempt_note_revisions(
 ) -> set[str]:
     """Revisions of this attempt's note-only commits for the snapshot pre-fill.
 
-    The same notion ``lifecycle`` passes to ``_validate_handoff_note`` as
+    The same notion ``handoff_note.validate_handoff_note_for_attempt`` passes to
+    ``validate_handoff_note`` as
     ``note_commit_revisions``: note-touching commits of this attempt (authored
     at or after the attempt start) that do not carry work. A note-touching
     commit that deletes the note while changing other files is work that
