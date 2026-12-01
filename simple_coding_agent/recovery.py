@@ -953,6 +953,156 @@ def strip_result_bookkeeping(body: str) -> str:
     return "\n".join(lines).strip()
 
 
+#: Structural header of a foreign ``coding-agent`` claim comment: the literal
+#: ``coding-agent claims <workflow>#<n>/<k>`` line at the very top of the
+#: body (after up to three leading spaces, so indented code blocks never
+#: match). Human prose quoting the line anywhere else never matches: the
+#: runtime always renders it at the top.
+_CODING_AGENT_CLAIM_HEADER_RE = re.compile(
+    r"\A[ \t]{0,3}coding-agent claims [A-Za-z0-9_-]+#\d+/\d+\b"
+)
+
+#: Structural header of a foreign ``coding-agent`` terminal comment: the
+#: literal ``coding-agent <workflow>#<n>/<k>: <outcome>`` line at the very
+#: top of the body. Same top-only rule as the claim header above.
+_CODING_AGENT_TERMINAL_HEADER_RE = re.compile(
+    r"\A[ \t]{0,3}coding-agent [A-Za-z0-9_-]+#\d+/\d+:\s*\S"
+)
+
+#: The ``kind`` recorded in a foreign ``coding-agent`` trailing marker for a
+#: claim or terminal comment.
+_CODING_AGENT_CLAIM_KIND_RE = re.compile(r"kind\s*=\s*(?:claim|terminal)\b")
+
+#: The ``kind`` recorded in a foreign trailing marker for a triage document.
+_CODING_AGENT_POST_COMMENT_KIND_RE = re.compile(r"kind\s*=\s*post-comment\b")
+
+#: The runtime-written footer closing a foreign ``coding-agent`` triage
+#: document. Only the ``Attempt`` and ``Workflow`` lines are required: they
+#: uniquely identify the document however the model words the ``Step`` and
+#: ``Configuration`` lines around them.
+_CODING_AGENT_TRIAGE_ATTEMPT_RE = re.compile(
+    r"^Attempt:\s*triage#\d+/\d+\s*$", re.MULTILINE
+)
+_CODING_AGENT_TRIAGE_WORKFLOW_RE = re.compile(
+    r"^Workflow:\s*triage\s*$", re.MULTILINE
+)
+
+#: How many trailing lines before the final marker may carry the triage
+#: footer. The footer is runtime-written directly above the marker, so a
+#: human discussion that merely mentions the footer lines mid-body never
+#: matches.
+_CODING_AGENT_TRIAGE_FOOTER_LINES = 15
+
+#: Per-comment and total bounds for the comment part of the starting prompt
+#: (issue #430). They mirror the foreign ``coding-agent`` presentation bound
+#: (8,000 characters per comment, 64,000 in total): growth is human-paced,
+#: but the prompt must stay bounded without relying on the model to ignore
+#: superseded history.
+PROMPT_COMMENT_PER_COMMENT_LIMIT = 8000
+PROMPT_COMMENTS_TOTAL_LIMIT = 64000
+
+
+def _trailing_hidden_marker(stripped: str) -> str | None:
+    """Return the trailing hidden marker in a right-stripped body, if any.
+
+    The marker must end exactly at the end of the body, so a human comment
+    that merely quotes a marker mid-body never matches.
+    """
+
+    markers = list(_HIDDEN_MARKER_RE.finditer(stripped))
+    if not markers:
+        return None
+    last = markers[-1]
+    if last.end() != len(stripped):
+        return None
+    return last.group(0)
+
+
+def is_coding_agent_claim_or_terminal(body: str) -> bool:
+    """Whether a comment body is a foreign ``coding-agent`` claim or terminal.
+
+    Structural, never identity-based: the ``coding-agent claims ...`` or
+    ``coding-agent <workflow>#<n>/<k>: <outcome>`` header must start the
+    body, and the matching ``<!-- coding-agent attempt=... kind=claim|terminal
+    ... -->`` marker must close it. Either half alone -- a human quoting the
+    header in prose or the marker in a code span -- passes through verbatim.
+    """
+
+    text = body or ""
+    if _CODING_AGENT_CLAIM_HEADER_RE.search(text) is None and (
+        _CODING_AGENT_TERMINAL_HEADER_RE.search(text) is None
+    ):
+        return False
+    stripped = text.rstrip()
+    if not stripped.endswith("-->"):
+        return False
+    marker = _trailing_hidden_marker(stripped)
+    if marker is None:
+        return False
+    if "coding-agent" not in marker:
+        return False
+    if re.search(r"attempt\s*=", marker) is None:
+        return False
+    return _CODING_AGENT_CLAIM_KIND_RE.search(marker) is not None
+
+
+def is_coding_agent_triage_document(body: str) -> bool:
+    """Whether a comment body is a foreign ``coding-agent`` triage document.
+
+    Structural: the body must close with the runtime-written footer (an
+    ``Attempt: triage#<n>/<k>`` line and a ``Workflow: triage`` line in the
+    lines directly above the end) followed by a trailing ``kind=post-comment``
+    hidden marker. The model-written disclaimer line is deliberately not
+    consulted: it is not always exact. A human comment that merely mentions
+    the footer lines or quotes the marker elsewhere passes through verbatim.
+    """
+
+    text = body or ""
+    stripped = text.rstrip()
+    if not stripped.endswith("-->"):
+        return False
+    marker = _trailing_hidden_marker(stripped)
+    if marker is None:
+        return False
+    if _CODING_AGENT_POST_COMMENT_KIND_RE.search(marker) is None:
+        return False
+    prefix = stripped[: stripped.rfind(marker)].strip()
+    if not prefix:
+        return False
+    tail = "\n".join(prefix.splitlines()[-_CODING_AGENT_TRIAGE_FOOTER_LINES:])
+    if _CODING_AGENT_TRIAGE_ATTEMPT_RE.search(tail) is None:
+        return False
+    return _CODING_AGENT_TRIAGE_WORKFLOW_RE.search(tail) is not None
+
+
+def _truncate_prompt_comment(body: str) -> str:
+    """Cap one prompt comment at the per-comment bound, marking truncation."""
+
+    if len(body) <= PROMPT_COMMENT_PER_COMMENT_LIMIT:
+        return body
+    note = f"\n...[comment truncated to {PROMPT_COMMENT_PER_COMMENT_LIMIT} characters]"
+    head = PROMPT_COMMENT_PER_COMMENT_LIMIT - len(note)
+    return body[:head] + note
+
+
+def _apply_prompt_comment_bound(comments: list[str]) -> tuple[str, ...]:
+    """Drop the oldest whole comments past the total bound, noting how many."""
+
+    total = sum(len(comment) for comment in comments)
+    dropped = 0
+    while comments and total > PROMPT_COMMENTS_TOTAL_LIMIT:
+        total -= len(comments.pop(0))
+        dropped += 1
+    if dropped == 0:
+        return tuple(comments)
+    noun = "comment" if dropped == 1 else "comments"
+    omission = (
+        f"[... {dropped} older {noun} omitted from the prompt"
+        " to stay within the size bound.]"
+    )
+    return (omission, *comments)
+
+
 def filter_prompt_comments(bodies: Iterable[str]) -> tuple[str, ...]:
     """Filter trusted comments down to what a starting prompt may carry.
 
@@ -960,23 +1110,46 @@ def filter_prompt_comments(bodies: Iterable[str]) -> tuple[str, ...]:
     note committed on the resumed branch, so they (including their note
     payloads) are dropped wholesale. Remaining generated results keep
     their human-readable prose with the machine bookkeeping stripped.
-    Ordinary human guidance passes through verbatim in its existing order.
+    Foreign ``coding-agent`` claim and terminal comments are pure noise for
+    the model, so structural matches (header at the top plus the matching
+    trailing marker) are dropped wholesale; a human quoting only the header
+    or only the marker passes through verbatim. Of the foreign
+    ``coding-agent`` triage documents at most one -- the newest -- is kept;
+    older briefs are superseded by the re-triage, while human comments
+    between them keep their order. The surviving comments are bounded in
+    total: the oldest whole comments past the bound are dropped and one
+    omission line says how many. Ordinary human guidance passes through
+    verbatim in its existing order.
 
     Presentation-only: detection, budget counting, and publication
     recovery keep reading the unfiltered history.
     """
 
-    filtered: list[str] = []
+    staged: list[tuple[str, bool]] = []
     for body in bodies:
         if is_generated_handoff_result(body):
+            continue
+        if is_coding_agent_claim_or_terminal(body):
+            continue
+        if is_coding_agent_triage_document(body):
+            staged.append((body, True))
             continue
         if is_generated_result_comment(body):
             stripped = strip_result_bookkeeping(body)
             if stripped:
-                filtered.append(stripped)
+                staged.append((stripped, False))
             continue
-        filtered.append(body)
-    return tuple(filtered)
+        staged.append((body, False))
+    triage_positions = [index for index, (_, triage) in enumerate(staged) if triage]
+    if len(triage_positions) > 1:
+        keep = triage_positions[-1]
+        staged = [
+            (content, triage)
+            for index, (content, triage) in enumerate(staged)
+            if not triage or index == keep
+        ]
+    truncated = [_truncate_prompt_comment(content) for content, _ in staged]
+    return _apply_prompt_comment_bound(truncated)
 
 
 # ---------------------------------------------------------------------------

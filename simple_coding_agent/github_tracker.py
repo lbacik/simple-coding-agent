@@ -1194,9 +1194,13 @@ class GitHubTracker:
         replacement Handoff note committed on the resumed branch, so those
         comments (including their note payloads) never reach the prompt;
         machine bookkeeping is stripped from generated results that remain.
-        Ordinary human guidance passes through verbatim in order, no matter
-        which login authored it: the filter is structural, so a shared
-        operator/agent identity never excludes human guidance.
+        Foreign ``coding-agent`` claim and terminal comments are dropped as
+        noise, and of the foreign ``coding-agent`` triage documents only the
+        newest is kept. The surviving comments are bounded in total with an
+        omission line when the oldest are dropped. Ordinary human guidance
+        passes through verbatim in order, no matter which login authored
+        it: the filter is structural, so a shared operator/agent identity
+        never excludes human guidance.
 
         Presentation-only: continuation detection, budget counting, and
         publication recovery keep reading the unfiltered history.
